@@ -1,0 +1,19 @@
+[Unit]
+Description=CloudFlare ImgBed for Panya (local R2)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/podman rm -f panya-imgbed
+ExecStart=/usr/bin/podman run --name panya-imgbed --rm \
+  -p 127.0.0.1:7658:8080 \
+  -v %h/repos/panya-imgbed-data:/app/data:Z \
+  docker.io/marseventh/cloudflare-imgbed:latest
+ExecStop=/usr/bin/podman stop -t 10 panya-imgbed
+Restart=always
+RestartSec=5
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

@@ -3,10 +3,10 @@
 // ============================================================
 //  Panya — standalone public bridge.
 //
-//  This is the process you expose through a tunnel (or run on a
-//  small VPS next to the Telegram Drive desktop app). It serves
-//  ONLY the Panya page and its API; it does not expose the LAPS
-//  proxy or any other part of the main site.
+//  This is the process you expose through a tunnel. It serves ONLY
+//  the Panya page and its API; it does not expose the LAPS proxy or
+//  any other part of the main site. It can proxy to a local ImgBed
+//  container (default) or the legacy Telegram Drive REST API.
 //
 //  Start it with:
 //    node --env-file=.env.panya panya-standalone.js
@@ -18,6 +18,11 @@ const { createPanya } = require('./panya');
 
 const app = express();
 const panya = createPanya({
+  storage: process.env.PANYA_STORAGE,
+  imgbedUrl: process.env.PANYA_IMGBED_URL,
+  imgbedUploadChannel: process.env.PANYA_IMGBED_UPLOAD_CHANNEL,
+  imgbedAuthCode: process.env.PANYA_IMGBED_AUTH_CODE,
+  imgbedFolder: process.env.PANYA_IMGBED_FOLDER,
   apiUrl: process.env.PANYA_TELEGRAM_API_URL,
   apiKey: process.env.PANYA_TELEGRAM_API_KEY,
   folderId: process.env.PANYA_TELEGRAM_FOLDER_ID,
@@ -53,6 +58,13 @@ app.use('/panya/api', panya.router);
 
 app.get(/^\/panya$/, (req, res) => res.redirect(301, '/panya/'));
 
+// The Panya shell references the shared LAPS stylesheet. Serve that one
+// file explicitly so the standalone bridge is visually complete too.
+app.get('/shell.css', (req, res) => {
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.sendFile(path.join(__dirname, 'public', 'shell.css'));
+});
+
 app.use(
   '/panya',
   express.static(path.join(__dirname, 'public', 'panya'), {
@@ -69,10 +81,11 @@ const PORT = Number(process.env.PANYA_PORT) || 3100;
 if (require.main === module) {
   app.listen(PORT, () => {
     console.log(`✅ Panya bridge running on port ${PORT}`);
+    const config = panya.config();
     console.log(
-      process.env.PANYA_TELEGRAM_API_KEY
-        ? '✅ Telegram Drive REST API configured'
-        : 'ℹ️  Telegram Drive REST API not configured'
+      config.configured
+        ? `✅ Panya storage configured: ${config.storage}`
+        : `ℹ️  Panya storage not configured (${config.storage})`
     );
   });
 }

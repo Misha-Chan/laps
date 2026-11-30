@@ -1,0 +1,13 @@
+[Unit]
+Description=Panya Cloudflare Named Tunnel
+After=network-online.target panya-bridge.service
+Wants=network-online.target panya-bridge.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/cloudflared tunnel run panya
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

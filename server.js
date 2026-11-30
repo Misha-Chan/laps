@@ -14,12 +14,17 @@ const app = express();
 const HOSTAKA_API_BASE = process.env.HOSTAKA_API_BASE || 'https://hostaka.fun';
 
 // ============================================================
-// Panya — معرض عام مدعوم بتخزين Telegram Drive (REST API).
-// الـ API يعمل فقط حين يتوفر PANYA_TELEGRAM_API_KEY (الجسر المحلي).
-// على Vercel نكتفي بخدمة الواجهة + /panya/config، والواجهة
-// تتصل بالجسر عبر PANYA_PUBLIC_API_BASE أو ?api=...
+// Panya — معرض عام بتخزين قابل للتبديل (ImgBed افتراضياً).
+// الـ API يعمل على الجسر المحلي؛ على Vercel نكتفي بالواجهة +
+// /panya/config، والواجهة تتصل بالجسر عبر PANYA_PUBLIC_API_BASE
+// أو ?api=... . يمكن الرجوع لـ Telegram Drive عبر PANYA_STORAGE.
 // ============================================================
 const panya = createPanya({
+  storage: process.env.PANYA_STORAGE,
+  imgbedUrl: process.env.PANYA_IMGBED_URL,
+  imgbedUploadChannel: process.env.PANYA_IMGBED_UPLOAD_CHANNEL,
+  imgbedAuthCode: process.env.PANYA_IMGBED_AUTH_CODE,
+  imgbedFolder: process.env.PANYA_IMGBED_FOLDER,
   apiUrl: process.env.PANYA_TELEGRAM_API_URL,
   apiKey: process.env.PANYA_TELEGRAM_API_KEY,
   folderId: process.env.PANYA_TELEGRAM_FOLDER_ID,
@@ -161,10 +166,11 @@ const PORT = process.env.PORT || 3000;
 if (require.main === module) {
   app.listen(PORT, () => {
     console.log(`✅ laps server running on port ${PORT} (proxying /api to ${HOSTAKA_API_BASE})`);
+    const config = panya.config();
     console.log(
-      process.env.PANYA_TELEGRAM_API_KEY
-        ? '✅ Panya: Telegram Drive REST API configured'
-        : 'ℹ️  Panya: storage not configured (UI/config only)'
+      config.configured
+        ? `✅ Panya: ${config.storage} configured`
+        : `ℹ️  Panya: storage not configured (${config.storage}; UI/config only)`
     );
   });
 }

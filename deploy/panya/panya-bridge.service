@@ -1,0 +1,15 @@
+[Unit]
+Description=Panya local bridge (ImgBed backend)
+After=network-online.target panya-imgbed.service
+Wants=network-online.target panya-imgbed.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/repos/laps
+ExecStart=/usr/bin/node --env-file=.env.panya panya-standalone.js
+Restart=always
+RestartSec=5
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=default.target

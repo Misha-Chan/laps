@@ -21,19 +21,29 @@ npm start
 
 ---
 
-# Panya — معرض عام بتخزين Telegram Drive
+# Panya — معرض عام بتخزين ImgBed
 
-Panya صفحة عامة بدون تسجيل دخول: أي زائر يفتح `/panya/` ويشاهد الصور والفيديوهات، وأي زائر يقدر يرفع صورة أو فيديو. الملفات نفسها تُخزَّن في مجلد **Panya** داخل Telegram Drive، والجسر المحلي يتكلم مع **REST API** الخاص بتطبيق Telegram Drive.
+Panya صفحة عامة بدون تسجيل دخول: أي زائر يفتح `/panya/` ويشاهد الصور والفيديوهات، وأي زائر يقدر يرفع صورة أو فيديو. التخزين الافتراضي الآن **CloudFlare ImgBed** (نسخة Docker محلية مع R2 محلي، ويمكن ربطها لاحقاً بـ Telegram Bot أو Cloudflare R2 أو S3). جسر Panya يمرّر الرفع والقائمة والوسائط إلى ImgBed ويحفظ الوصف/الاسم الأصلي فقط في `.panya-data/manifest.json`.
 
-## تشغيل الجسر محلياً
+## التشغيل محلياً (Podman + ImgBed)
 
-1. افتح تطبيق **Telegram Drive** وسجّل الدخول.
-2. من إعدادات التطبيق فعّل **REST API** على المنفذ `8550`.
-3. أنشئ مجلداً اسمه `Panya` (أو استخدم الـ folder id مباشرة).
-4. انسخ `.env.example` إلى `.env.panya` واملأ:
-   - `PANYA_TELEGRAM_API_KEY`: مفتاح REST API (64 حرف hex).
-   - `PANYA_TELEGRAM_FOLDER_ID`: رقم مجلد Panya من `GET /api/v1/folders`، أو اتركه فارغاً واستخدم `PANYA_TELEGRAM_FOLDER_NAME=Panya`.
-5. شغّل الجسر:
+1. أنشئ مجلد البيانات وشغّل حاوية ImgBed:
+
+```bash
+mkdir -p "$HOME/repos/panya-imgbed-data"
+podman run -d --name panya-imgbed \
+  -p 127.0.0.1:7658:8080 \
+  -v "$HOME/repos/panya-imgbed-data:/app/data:Z" \
+  docker.io/marseventh/cloudflare-imgbed:latest
+```
+
+2. من لوحة إدارة ImgBed (`http://127.0.0.1:7658`) فعّل **Public Browse** (أو اتركه مقيّداً على مجلد Panya فقط). تأكد أن قناة الرفع `cfr2` متاحة.
+3. انسخ `.env.example` إلى `.env.panya` واضبط:
+   - `PANYA_STORAGE=imgbed`
+   - `PANYA_IMGBED_URL=http://127.0.0.1:7658`
+   - `PANYA_IMGBED_UPLOAD_CHANNEL=cfr2`
+   - `PANYA_IMGBED_AUTH_CODE` فقط إذا فعّلت حماية الرفع في ImgBed.
+4. شغّل جسر Panya:
 
 ```bash
 npm install
@@ -49,7 +59,7 @@ npm run panya
 ## النشر العام (Vercel + نفق Cloudflare)
 
 - صفحة Panya تُخدَّم من `laps.hostaka.fun/panya/` عبر Vercel.
-- الـ API يحتاج جسراً محلياً لأن Telegram Drive يعمل على جهازك. عرّض **الجسر المستقل فقط** (منفذ `3100`) عبر Cloudflare Tunnel:
+- الـ API يحتاج جسراً محلياً لأن ImgBed يعمل على جهازك. عرّض **الجسر المستقل فقط** (منفذ `3100`) عبر Cloudflare Tunnel:
 
 ```bash
 cloudflared tunnel --url http://127.0.0.1:3100
@@ -63,8 +73,9 @@ cloudflared tunnel --url http://127.0.0.1:3100
 ## ملاحظات مهمة
 
 - **لا تسجيل دخول**: الرفع مفتوح للجميع. الجسر يطبّق حدود معدل، قائمة أنواع MIME مسموحة، وحد حجم افتراضي `95MB` (Cloudflare Free يحد الطلب بـ~100MB).
-- **الوسائط في Telegram Drive**، بينما الوصف/الاسم الأصلي في `.panya-data/manifest.json` محلياً. لا تُرفع `.panya-data/` إلى Git.
-- **تطبيق Telegram Drive يجب أن يبقى مفتوحاً ومسجلاً**. لو أُغلق، سيرجع الجسر خطأ تخزين.
-- تم تعطيل **WebDAV** في إعدادات Telegram Drive لأن تشغيله مع REST API كان يسبب `database is locked` في جلسة SQLite. الجلسة نفسها حُوّلت إلى **WAL**. إن أعدت تفعيل WebDAV قد تعود مشكلة القفل.
-- مفتاح REST API لا يظهر أبداً في صفحة `/panya/config` ولا في الواجهة؛ يبقى في `.env.panya` على السيرفر فقط.
-- زمن تحميل الوسائط أول مرة قد يكون بطيئاً لأن Telegram Drive يجلب الملف من تيليجرام ثم يمرره للنفق. بعدها يعتمد على كاش Cloudflare/المتصفح و Range requests.
+- **الوسائط في ImgBed**، بينما الوصف/الاسم الأصلي في `.panya-data/manifest.json` محلياً. لا تُرفع `.panya-data/` إلى Git.
+- **حاوية ImgBed يجب أن تبقى شغالة**. لو توقفت، سيرجع الجسر خطأ تخزين. الوحدة `deploy/panya/panya-imgbed.service` تشغّلها تلقائياً.
+- ImgBed يدعم قنوات متعددة (`cfr2`، `telegram`، `s3`، وغيرها). حالياً نستخدم R2 المحلي داخل Docker للتجربة؛ يمكن تحويل القناة إلى Telegram Bot أو Cloudflare R2 لاحقاً دون تغيير واجهة Panya.
+- **الرجوع إلى Telegram Drive**: اضبط `PANYA_STORAGE=telegram-drive` واملأ متغيرات `PANYA_TELEGRAM_*` في `.env.panya`. كود Telegram Drive باقٍ كخيار احتياطي.
+- لا يظهر أي مفتاح تخزين في `/panya/config` أو الواجهة؛ يبقى في `.env.panya` على السيرفر فقط.
+- زمن تحميل الوسائط أول مرة قد يعتمد على قناة ImgBed. بعدها يعتمد على كاش المتصفح و Range requests.

@@ -1,12 +1,13 @@
 'use strict';
 
 // ============================================================
-//  Panya — public gallery backed by Telegram Drive.
+//  Panya — public gallery with a pluggable media backend.
 //
-//  The bridge talks to Telegram Drive's local REST API
-//  (default: http://127.0.0.1:8550/api/v1) and keeps only
-//  captions/original names in a small local manifest. The
-//  media itself lives in a dedicated Telegram Drive folder.
+//  Default: CloudFlare ImgBed (self-hosted / Cloudflare ImgBed).
+//  Legacy: Telegram Drive's local REST API (PANYA_STORAGE=telegram-drive).
+//
+//  The bridge keeps captions/original names in a small local manifest
+//  and proxies uploads, listing, and media through the selected backend.
 // ============================================================
 
 const express = require('express');
@@ -169,6 +170,23 @@ function createPanya(options = {}) {
   const configuredFolderId = Number(options.folderId) || null;
   const folderName = String(options.folderName || 'Panya').trim() || 'Panya';
   const publicApiBase = normalizePublicApiBase(options.publicApiBase);
+
+  // "imgbed" is the new default. The legacy Telegram Drive adapter stays
+  // available with PANYA_STORAGE=telegram-drive so existing deployments can
+  // roll back without changing code.
+  const requestedStorage = String(options.storage || 'imgbed').trim().toLowerCase();
+  const storageMode = requestedStorage === 'telegram-drive' || requestedStorage === 'telegram'
+    ? 'telegram-drive'
+    : 'imgbed';
+  const imgbedUrl = normalizeUrl(options.imgbedUrl);
+  const imgbedUploadChannel = String(options.imgbedUploadChannel || 'cfr2').trim() || 'cfr2';
+  const imgbedAuthCode = String(options.imgbedAuthCode || '').trim();
+  const imgbedFolder = String(options.imgbedFolder || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/\.\./g, '')
+    .replace(/^\/+|\/+$/g, '');
+
   const maxUploadMb = Math.max(
     1,
     Math.min(Number(options.maxUploadMb) || 200, 2000)
@@ -181,7 +199,10 @@ function createPanya(options = {}) {
   );
   const listPerMinute = Math.max(1, Number(options.listPerMinute) || 120);
   const mediaPerMinute = Math.max(1, Number(options.mediaPerMinute) || 600);
-  const configured = Boolean(apiUrl && apiKey && (configuredFolderId || folderName));
+
+  const configured = storageMode === 'imgbed'
+    ? Boolean(imgbedUrl)
+    : Boolean(apiUrl && apiKey && (configuredFolderId || folderName));
 
   // Vercel's bundle directory is read-only; keep local metadata in /tmp there.
   // The real bridge (local/standalone) still uses .panya-data next to the app.
@@ -234,15 +255,17 @@ function createPanya(options = {}) {
 
   function redact(message) {
     let text = String(message || '').split(apiUrl).join('<telegram-api>');
+    if (imgbedUrl) text = text.split(imgbedUrl).join('<imgbed>');
     if (apiKey) text = text.split(apiKey).join('<api-key>');
+    if (imgbedAuthCode) text = text.split(imgbedAuthCode).join('<imgbed-auth>');
     return text;
   }
 
-  function requestTelegram(pathname, requestOptions = {}) {
-    const target = new URL(`${apiUrl}${pathname}`);
+  function requestUrl(targetUrl, requestOptions = {}, baseHeaders = {}) {
+    const target = targetUrl instanceof URL ? targetUrl : new URL(String(targetUrl));
     const transport = target.protocol === 'https:' ? https : http;
     const headers = {
-      'X-API-Key': apiKey,
+      ...baseHeaders,
       ...(requestOptions.headers || {}),
     };
     let bodyBuffer = null;
@@ -268,7 +291,7 @@ function createPanya(options = {}) {
       );
 
       req.on('timeout', () =>
-        req.destroy(new Error('Telegram Drive API request timed out'))
+        req.destroy(new Error(`Storage API request timed out (${target.host})`))
       );
       req.on('error', reject);
 
@@ -282,13 +305,25 @@ function createPanya(options = {}) {
     });
   }
 
+  function requestTelegram(pathname, requestOptions = {}) {
+    return requestUrl(`${apiUrl}${pathname}`, requestOptions, {
+      'X-API-Key': apiKey,
+    });
+  }
+
+  function requestImgBed(pathname, requestOptions = {}) {
+    const base = imgbedUrl.endsWith('/') ? imgbedUrl : `${imgbedUrl}/`;
+    const target = new URL(String(pathname).replace(/^\/+/, ''), base);
+    return requestUrl(target, requestOptions);
+  }
+
   async function readBody(res, limit = 10 * 1024 * 1024) {
     const chunks = [];
     let total = 0;
 
     for await (const chunk of res) {
       total += chunk.length;
-      if (total > limit) throw new Error('Telegram Drive response is too large');
+      if (total > limit) throw new Error('Storage API response is too large');
       chunks.push(chunk);
     }
 
@@ -460,6 +495,94 @@ function createPanya(options = {}) {
     return files.slice(0, maxItems);
   }
 
+  // ---- CloudFlare ImgBed backend ------------------------------
+
+  function imgbedError(res, body) {
+    const detail = body && (body.error || body.message);
+    const message =
+      typeof detail === 'string'
+        ? detail
+        : detail && detail.message
+          ? detail.message
+          : `ImgBed returned ${res.statusCode}`;
+    const error = new Error(message);
+    error.code = 'IMGBED_API_ERROR';
+    error.status = res.statusCode === 404
+      ? 404
+      : res.statusCode === 403 || res.statusCode === 503
+        ? 503
+        : 502;
+    error.publicMessage = error.status === 404
+      ? 'الملف غير موجود.'
+      : error.status === 503
+        ? 'تخزين Panya غير متاح مؤقتاً. تأكد من أن ImgBed يعمل ومفعّل عليه Public Browse.'
+        : 'تعذّر الوصول إلى ImgBed.';
+    return error;
+  }
+
+  function imgbedIdFromSrc(src) {
+    try {
+      const pathname = new URL(String(src), imgbedUrl).pathname;
+      const marker = '/file/';
+      const index = pathname.indexOf(marker);
+      const raw = index >= 0
+        ? pathname.slice(index + marker.length)
+        : pathname.split('/').filter(Boolean).pop();
+      return raw ? decodeURIComponent(raw) : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function imgbedNameFromId(id) {
+    const text = String(id || '');
+    const underscore = text.indexOf('_');
+    return underscore >= 0 ? text.slice(underscore + 1) : text;
+  }
+
+  function makeImgBedItem(file, meta = {}) {
+    const id = String(file.name || file.id || '');
+    if (!id) return null;
+
+    const metadata = file.metadata || {};
+    const name = safeOriginalName(meta.originalName || imgbedNameFromId(id));
+    const type = resolveMediaType(name, meta.mime || metadata.FileType || '');
+    if (!type) return null;
+
+    const timestamp = Number(metadata.TimeStamp);
+    const uploadedAt = meta.uploadedAt
+      || (Number.isFinite(timestamp) && timestamp > 0
+        ? new Date(timestamp).toISOString()
+        : new Date(0).toISOString());
+
+    return {
+      id,
+      name,
+      caption: meta.caption || '',
+      mime: type.mime,
+      kind: type.kind,
+      size: Number(meta.size || metadata.FileSizeBytes || 0) || 0,
+      uploadedAt,
+      mediaPath: `/media/${encodeURIComponent(id)}/${encodeURIComponent(name)}`,
+    };
+  }
+
+  async function listImgBedFiles() {
+    const query = new URLSearchParams({
+      recursive: 'false',
+      count: String(maxItems),
+    });
+    if (imgbedFolder) query.set('dir', imgbedFolder);
+
+    const res = await requestImgBed(`/api/public/list?${query.toString()}`, {
+      timeout: 120000,
+    });
+    const body = await readJson(res);
+    if (res.statusCode !== 200) throw imgbedError(res, body);
+
+    return Array.isArray(body.files) ? body.files.slice(0, maxItems) : [];
+  }
+
   let listCache = { at: 0, items: [] };
   const LIST_TTL = 15000;
 
@@ -468,14 +591,24 @@ function createPanya(options = {}) {
       return listCache.items;
     }
 
-    const folderId = await resolveFolderId();
-    const [files, manifest] = await Promise.all([
-      listFiles(folderId),
-      loadManifest(),
-    ]);
+    const manifest = await loadManifest();
+    let files;
+    if (storageMode === 'imgbed') {
+      files = await listImgBedFiles();
+    } else {
+      files = await listFiles(await resolveFolderId());
+    }
 
     const items = files
-      .map((file) => makeItem(file, manifest.items[String(file.id)] || {}))
+      .map((file) => {
+        const id = storageMode === 'imgbed'
+          ? String(file.name || file.id || '')
+          : String(file.id);
+        const meta = manifest.items[id] || {};
+        return storageMode === 'imgbed'
+          ? makeImgBedItem(file, meta)
+          : makeItem(file, meta);
+      })
       .filter(Boolean)
       .sort((a, b) => {
         const left = new Date(b.uploadedAt).getTime() || 0;
@@ -516,8 +649,9 @@ function createPanya(options = {}) {
   if (!configured) {
     router.use((_req, res) =>
       res.status(503).json({
-        error:
-          'تخزين Panya غير مهيأ على هذا النشر. شغّل جسر Telegram Drive المحلي وحدّد PANYA_PUBLIC_API_BASE.',
+        error: storageMode === 'imgbed'
+          ? 'تخزين Panya غير مهيأ على هذا النشر. شغّل حاوية ImgBed وحدّد PANYA_IMGBED_URL.'
+          : 'تخزين Panya غير مهيأ على هذا النشر. شغّل جسر Telegram Drive المحلي وحدّد PANYA_PUBLIC_API_BASE.',
         code: 'PANYA_NOT_CONFIGURED',
       })
     );
@@ -525,9 +659,12 @@ function createPanya(options = {}) {
       router,
       config: () => ({
         service: 'Panya',
-        storage: 'Telegram Drive (REST API)',
+        storage: storageMode === 'imgbed'
+          ? 'ImgBed (CloudFlare ImgBed)'
+          : 'Telegram Drive (REST API)',
+        storageMode,
         apiBase: publicApiBase,
-        configured: false,
+        configured: Boolean(publicApiBase),
         maxUploadMb,
         maxUploadBytes,
       }),
@@ -593,31 +730,72 @@ function createPanya(options = {}) {
 
       try {
         const stat = await fsp.stat(req.file.path);
-        const folderId = await resolveFolderId();
+        let remoteId = '';
+        let remoteFile = null;
+        let uploadedAt = '';
 
-        const form = new FormData();
-        form.append('file', fs.createReadStream(req.file.path), {
-          filename: remoteName,
-          contentType: type.mime,
-          knownLength: stat.size,
-        });
-        form.append('folder_id', String(folderId));
+        if (storageMode === 'imgbed') {
+          const form = new FormData();
+          form.append('file', fs.createReadStream(req.file.path), {
+            filename: remoteName,
+            contentType: type.mime,
+            knownLength: stat.size,
+          });
 
-        const headers = {
-          ...form.getHeaders(),
-          'X-API-Key': apiKey,
-          'Content-Length': String(form.getLengthSync()),
-        };
+          const query = new URLSearchParams({
+            uploadChannel: imgbedUploadChannel,
+            returnFormat: 'full',
+          });
+          if (imgbedFolder) query.set('uploadFolder', imgbedFolder);
+          if (imgbedAuthCode) query.set('authCode', imgbedAuthCode);
 
-        const apiRes = await requestTelegram('/files', {
-          method: 'POST',
-          headers,
-          bodyStream: form,
-          timeout: 10 * 60 * 1000,
-        });
-        const body = await readJson(apiRes);
-        if (apiRes.statusCode !== 200 || !body.id) {
-          throw apiError(apiRes, body);
+          const apiRes = await requestImgBed(`/upload?${query.toString()}`, {
+            method: 'POST',
+            headers: {
+              ...form.getHeaders(),
+              'Content-Length': String(form.getLengthSync()),
+            },
+            bodyStream: form,
+            timeout: 10 * 60 * 1000,
+          });
+          const body = await readJson(apiRes);
+          if (apiRes.statusCode !== 200) throw imgbedError(apiRes, body);
+
+          const entry = Array.isArray(body) ? body[0] : body;
+          const src = entry && entry.src;
+          remoteId = src ? imgbedIdFromSrc(src) : '';
+          if (!remoteId) throw new Error('ImgBed did not return a file URL');
+          uploadedAt = new Date().toISOString();
+        } else {
+          const folderId = await resolveFolderId();
+          const form = new FormData();
+          form.append('file', fs.createReadStream(req.file.path), {
+            filename: remoteName,
+            contentType: type.mime,
+            knownLength: stat.size,
+          });
+          form.append('folder_id', String(folderId));
+
+          const headers = {
+            ...form.getHeaders(),
+            'X-API-Key': apiKey,
+            'Content-Length': String(form.getLengthSync()),
+          };
+
+          const apiRes = await requestTelegram('/files', {
+            method: 'POST',
+            headers,
+            bodyStream: form,
+            timeout: 10 * 60 * 1000,
+          });
+          const body = await readJson(apiRes);
+          if (apiRes.statusCode !== 200 || !body.id) {
+            throw apiError(apiRes, body);
+          }
+
+          remoteId = String(body.id);
+          remoteFile = body;
+          uploadedAt = normalizeApiDate(body.created_at);
         }
 
         const meta = {
@@ -625,14 +803,14 @@ function createPanya(options = {}) {
           originalName: safeOriginalName(req.file.originalname),
           mime: type.mime,
           size: stat.size,
-          uploadedAt: normalizeApiDate(body.created_at),
+          uploadedAt,
         };
 
         let warning = null;
         try {
           await withManifestLock(async () => {
             const manifest = await loadManifest(true);
-            manifest.items[String(body.id)] = meta;
+            manifest.items[remoteId] = meta;
             await saveManifest(manifest);
           });
         } catch (error) {
@@ -642,9 +820,20 @@ function createPanya(options = {}) {
 
         listCache = { at: 0, items: [] };
 
+        const item = storageMode === 'imgbed'
+          ? makeImgBedItem({
+              name: remoteId,
+              metadata: {
+                FileType: type.mime,
+                FileSizeBytes: stat.size,
+                TimeStamp: new Date(uploadedAt).getTime(),
+              },
+            }, meta)
+          : makeItem(remoteFile, meta);
+
         return res.status(201).json({
           service: 'Panya',
-          item: makeItem(body, meta),
+          item,
           warning,
         });
       } finally {
@@ -653,7 +842,94 @@ function createPanya(options = {}) {
     })
   );
 
+  async function serveImgBedMedia(req, res) {
+    const id = String(req.params.id || '');
+    if (!id || id.length > 300 || id.includes('/') || id.includes('\\')) {
+      return res.status(404).json({ error: 'الملف غير موجود.', code: 'NOT_FOUND' });
+    }
+
+    const name = String(req.params.name || '');
+    const type = resolveMediaType(name, '');
+    if (!type) {
+      return res.status(404).json({ error: 'الملف غير موجود.', code: 'NOT_FOUND' });
+    }
+
+    const isHead = req.method === 'HEAD';
+    const headers = {};
+    // ImgBed supports Range on GET. For HEAD, use a full GET so we can return
+    // the real Content-Length (its HEAD response reports 0 in Docker mode).
+    if (!isHead && req.headers.range) headers.Range = req.headers.range;
+    if (!isHead && req.headers['if-range']) headers['If-Range'] = req.headers['if-range'];
+
+    const upstream = await requestImgBed(`/file/${encodeURIComponent(id)}`, {
+      method: 'GET',
+      headers,
+      timeout: 10 * 60 * 1000,
+    });
+
+    if (![200, 206].includes(upstream.statusCode)) {
+      const body = await readJson(upstream);
+      const error = imgbedError(upstream, body);
+      return res.status(error.status || 502).json({
+        error:
+          error.status === 404
+            ? 'الملف غير موجود.'
+            : 'تعذّر جلب الملف من ImgBed.',
+        code: error.status === 404 ? 'NOT_FOUND' : (error.code || 'STORAGE_ERROR'),
+      });
+    }
+
+    res.status(isHead ? 200 : upstream.statusCode);
+    res.setHeader('Content-Type', type.mime);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="${name.replace(/[^a-zA-Z0-9._-]/g, '_')}"`
+    );
+
+    for (const key of [
+      'content-length',
+      'content-range',
+      'accept-ranges',
+      'etag',
+      'last-modified',
+      'cache-control',
+    ]) {
+      if (upstream.headers[key]) res.setHeader(key, upstream.headers[key]);
+    }
+    if (!res.getHeader('Cache-Control')) {
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+    }
+
+    if (upstream.statusCode === 200 && !res.getHeader('Content-Length')) {
+      try {
+        const manifest = await loadManifest();
+        const knownSize = Number(manifest.items[id] && manifest.items[id].size);
+        if (knownSize > 0) res.setHeader('Content-Length', String(knownSize));
+      } catch {
+        // Size is optional; Range responses still expose the total.
+      }
+    }
+
+    if (isHead) {
+      upstream.resume();
+      return res.end();
+    }
+
+    try {
+      await pipeline(upstream, res);
+    } catch (error) {
+      if (error.code !== 'ERR_STREAM_PREMATURE_CLOSE') {
+        if (!res.headersSent) throw error;
+        res.destroy();
+      }
+    }
+  }
+
   async function serveMedia(req, res) {
+    if (storageMode === 'imgbed') return serveImgBedMedia(req, res);
+
     const fileId = Number(req.params.id);
     if (!Number.isInteger(fileId) || fileId <= 0) {
       return res.status(404).json({ error: 'الملف غير موجود.', code: 'NOT_FOUND' });
@@ -769,15 +1045,16 @@ function createPanya(options = {}) {
 
     if (error.status) {
       return res.status(error.status).json({
-        error: error.message,
+        error: error.publicMessage || error.message,
         code: error.code || 'PANYA_ERROR',
       });
     }
 
     console.error('Panya storage error:', redact(error.stack || error.message));
     res.status(502).json({
-      error:
-        'تعذّر الوصول إلى Telegram Drive. تأكد من أن التطبيق مفتوح وأن REST API مفعّل.',
+      error: storageMode === 'imgbed'
+        ? 'تعذّر الوصول إلى ImgBed. تأكد من أن حاوية ImgBed تعمل وأن PANYA_IMGBED_URL صحيح.'
+        : 'تعذّر الوصول إلى Telegram Drive. تأكد من أن التطبيق مفتوح وأن REST API مفعّل.',
       code: 'STORAGE_ERROR',
     });
   });
@@ -786,7 +1063,10 @@ function createPanya(options = {}) {
     router,
     config: () => ({
       service: 'Panya',
-      storage: 'Telegram Drive (REST API)',
+      storage: storageMode === 'imgbed'
+        ? 'ImgBed (CloudFlare ImgBed)'
+        : 'Telegram Drive (REST API)',
+      storageMode,
       apiBase: publicApiBase,
       configured: true,
       maxUploadMb,
