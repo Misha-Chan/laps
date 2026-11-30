@@ -189,7 +189,7 @@ function createPanya(options = {}) {
 
   const maxUploadMb = Math.max(
     1,
-    Math.min(Number(options.maxUploadMb) || 200, 2000)
+    Math.min(Number(options.maxUploadMb) || 95, 2000)
   );
   const maxUploadBytes = maxUploadMb * 1024 * 1024;
   const maxItems = Math.max(1, Math.min(Number(options.maxItems) || 500, 5000));

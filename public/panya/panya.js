@@ -116,8 +116,8 @@ const state = {
   selectedFile: null,
   uploading: false,
   config: {
-    maxUploadMb: 200,
-    maxUploadBytes: 200 * 1024 * 1024,
+    maxUploadMb: 95,
+    maxUploadBytes: 95 * 1024 * 1024,
   },
 };
 
