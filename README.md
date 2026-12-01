@@ -65,26 +65,22 @@ npm run panya
 
 > السكربتان يقرآن `.env.panya` تلقائياً. للتحكم اليدوي: `node --env-file=.env.panya panya-standalone.js`.
 
-## النشر العام (Vercel + نفق Cloudflare)
+## النشر العام (Vercel + Cloudflare Worker)
 
 - صفحة Panya تُخدَّم من `laps.hostaka.fun/panya/` عبر Vercel.
-- الـ API يحتاج جسراً محلياً لأن ImgBed يعمل على جهازك. عرّض **الجسر المستقل فقط** (منفذ `3100`) عبر Cloudflare Tunnel:
-
-```bash
-cloudflared tunnel --url http://127.0.0.1:3100
-```
-
-- في Vercel أضف متغير البيئة:
-  - `PANYA_PUBLIC_API_BASE=https://<tunnel-host>/panya/api`
-- لو ما تقدر تضيف متغير على Vercel، استخدم `?api=https://<tunnel-host>/panya/api` في رابط الصفحة (مفيد للتجربة فقط).
-- للنشر الدائم استخدم **Named Tunnel** من Cloudflare بدل quick tunnel، وثبّت الـ hostname. النفق السريع (`trycloudflare.com`) مؤقت ويتغير عند إعادة التشغيل.
+- الـ API العام يعمل على Cloudflare Worker:
+  `https://panya-api.panya-hostaka.workers.dev/panya/api`
+- الصفحات العامة تستخدم الـ Worker تلقائياً. الصفحات المحلية (`127.0.0.1` / `localhost`) تستخدم الجسر المحلي.
+- `/panya/config` يرجع `apiBase` للـ Worker افتراضياً. يمكن تجاوزه عبر `PANYA_CLOUD_API_BASE` أو `?api=...`.
+- النفق القديم `panya-api.hostaka.fun` باقٍ كاحتياط محلي فقط، والصفحة العامة لا تعتمد عليه.
+- كود الـ Worker وطريقة نشره في `deploy/panya/cloudflare-worker/`.
 
 ## ملاحظات مهمة
 
 - **لا تسجيل دخول**: الرفع مفتوح للجميع. الجسر يطبّق حدود معدل، قائمة أنواع MIME مسموحة، وحد حجم افتراضي `95MB` (Cloudflare Free يحد الطلب بـ~100MB).
-- **الوسائط في ImgBed**، بينما الوصف/الاسم الأصلي في `.panya-data/manifest.json` محلياً. لا تُرفع `.panya-data/` إلى Git.
-- **حاوية ImgBed يجب أن تبقى شغالة**. لو توقفت، سيرجع الجسر خطأ تخزين. الوحدة `deploy/panya/panya-imgbed.service` تشغّلها تلقائياً.
-- ImgBed يدعم قنوات متعددة (`cfr2`، `telegram`، `s3`، وغيرها). حالياً نستخدم R2 المحلي داخل Docker للتجربة؛ يمكن تحويل القناة إلى Telegram Bot أو Cloudflare R2 لاحقاً دون تغيير واجهة Panya.
+- **الوسائط في ImgBed على Cloudflare Pages** وقناة Telegram Bot، والوصف/الاسم الأصلي في D1. لا حاجة إلى R2 أو بطاقة دفع.
+- **النسخة العامة لا تحتاج الحاوية المحلية**. حاوية ImgBed المحلية والجسر المحلي يبقيان للرجوع فقط؛ لو توقفتا تبقى الصفحة العامة شغالة عبر Worker.
+- ImgBed يدعم قنوات متعددة؛ النشر العام يستخدم `telegram`. لا يوضع توكن البوت في الواجهة أو Git، بل في أسرار Cloudflare Pages.
 - **الرجوع إلى Telegram Drive**: اضبط `PANYA_STORAGE=telegram-drive` واملأ متغيرات `PANYA_TELEGRAM_*` في `.env.panya`. كود Telegram Drive باقٍ كخيار احتياطي.
-- لا يظهر أي مفتاح تخزين في `/panya/config` أو الواجهة؛ يبقى في `.env.panya` على السيرفر فقط.
+- لا يظهر أي مفتاح تخزين في `/panya/config` أو الواجهة؛ توكن Telegram محفوظ في أسرار Cloudflare Pages فقط.
 - زمن تحميل الوسائط أول مرة قد يعتمد على قناة ImgBed. بعدها يعتمد على كاش المتصفح و Range requests.

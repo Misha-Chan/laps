@@ -13,11 +13,17 @@ const app = express();
 // النطاق الرئيسي لهوستاكا (وين تعيش فعلياً كل الـ API + قاعدة البيانات)
 const HOSTAKA_API_BASE = process.env.HOSTAKA_API_BASE || 'https://hostaka.fun';
 
+// واجهة Panya العامة تتصل بـ Cloudflare Worker. الصفحات المحلية تستخدم
+// الجسر المحلي مباشرة، ويمكن دائمًا تجاوز هذا عبر ?api=... في الرابط.
+const PANYA_CLOUD_API_BASE =
+  process.env.PANYA_CLOUD_API_BASE ||
+  'https://panya-api.panya-hostaka.workers.dev/panya/api';
+
 // ============================================================
 // Panya — معرض عام بتخزين قابل للتبديل (ImgBed افتراضياً).
-// الـ API يعمل على الجسر المحلي؛ على Vercel نكتفي بالواجهة +
-// /panya/config، والواجهة تتصل بالجسر عبر PANYA_PUBLIC_API_BASE
-// أو ?api=... . يمكن الرجوع لـ Telegram Drive عبر PANYA_STORAGE.
+// على Vercel نكتفي بالواجهة + /panya/config، والواجهة العامة تتصل
+// بـ Cloudflare Worker. الجسر المحلي باقٍ للنسخة المحلية والرجوع.
+// يمكن الرجوع لـ Telegram Drive عبر PANYA_STORAGE.
 // ============================================================
 const panya = createPanya({
   storage: process.env.PANYA_STORAGE,
@@ -29,7 +35,7 @@ const panya = createPanya({
   apiKey: process.env.PANYA_TELEGRAM_API_KEY,
   folderId: process.env.PANYA_TELEGRAM_FOLDER_ID,
   folderName: process.env.PANYA_TELEGRAM_FOLDER_NAME,
-  publicApiBase: process.env.PANYA_PUBLIC_API_BASE,
+  publicApiBase: PANYA_CLOUD_API_BASE,
   dataDir: process.env.PANYA_DATA_DIR,
   maxUploadMb: process.env.PANYA_MAX_UPLOAD_MB,
   maxItems: process.env.PANYA_MAX_ITEMS,
