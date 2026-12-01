@@ -1,8 +1,22 @@
-# Panya local runtime (ImgBed)
+# Panya runtime (ImgBed)
 
-Panya runs as a small Express bridge on the laptop. Media is stored in a
-self-hosted **CloudFlare ImgBed** container using its local R2 channel. The
-public site is served by Vercel, and `panya-api.hostaka.fun` points at the
+The public deployment now runs without the laptop:
+
+- **ImgBed** on Cloudflare Pages (`panya-imgbed.pages.dev`).
+- **D1** for ImgBed metadata and Panya captions (`panya-imgbed`).
+- **Telegram Bot** channel for media bytes (no R2 / no payment card).
+- **Panya API** Worker (`panya-api.panya-hostaka.workers.dev`) for
+  `/panya/api/items`, `/panya/api/upload`, and `/panya/api/media/...`.
+
+The local Express bridge and local ImgBed container remain as rollback while
+the Cloudflare path is verified. Local pages use the local bridge; public pages
+use the Worker.
+
+## Local fallback runtime
+
+Panya can still run as a small Express bridge on the laptop. Media is stored in
+a self-hosted **CloudFlare ImgBed** container using its local R2 channel. The
+local site is served by Vercel, and `panya-api.hostaka.fun` can point at the
 laptop through a Cloudflare named tunnel.
 
 ## Services
@@ -38,6 +52,28 @@ The ImgBed data directory is `~/repos/panya-imgbed-data`; it holds
 - Optional: enable an upload `authCode` and set `PANYA_IMGBED_AUTH_CODE`.
 - To switch to Telegram/R2/S3 later, change the ImgBed channel and set
   `PANYA_IMGBED_UPLOAD_CHANNEL` accordingly. Panya's UI/API do not change.
+
+## Cloudflare Worker
+
+Source: `deploy/panya/cloudflare-worker/`.
+
+```bash
+cd deploy/panya/cloudflare-worker
+npx wrangler d1 execute panya-imgbed --remote --file schema.sql
+npx wrangler deploy
+```
+
+Bindings:
+
+| Name | Value |
+| --- | --- |
+| `PANYA_DB` | D1 `panya-imgbed` |
+| `IMGBED_BASE` | `https://panya-imgbed.pages.dev` |
+| `IMGBED_UPLOAD_CHANNEL` | `telegram` |
+| `MAX_UPLOAD_MB` | `95` |
+
+The Telegram bot token and chat id live only in Cloudflare Pages secrets
+(`TG_BOT_TOKEN`, `TG_CHAT_ID`). Do not put them in the Worker, frontend, or repo.
 
 ## Logs
 

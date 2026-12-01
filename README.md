@@ -23,7 +23,16 @@ npm start
 
 # Panya — معرض عام بتخزين ImgBed
 
-Panya صفحة عامة بدون تسجيل دخول: أي زائر يفتح `/panya/` ويشاهد الصور والفيديوهات، وأي زائر يقدر يرفع صورة أو فيديو. التخزين الافتراضي الآن **CloudFlare ImgBed** (نسخة Docker محلية مع R2 محلي، ويمكن ربطها لاحقاً بـ Telegram Bot أو Cloudflare R2 أو S3). جسر Panya يمرّر الرفع والقائمة والوسائط إلى ImgBed ويحفظ الوصف/الاسم الأصلي فقط في `.panya-data/manifest.json`.
+Panya صفحة عامة بدون تسجيل دخول: أي زائر يفتح `/panya/` ويشاهد الصور والفيديوهات، وأي زائر يقدر يرفع صورة أو فيديو.
+
+النشر العام الحالي لا يحتاج جهازك:
+
+- **ImgBed** على Cloudflare Pages: `https://panya-imgbed.pages.dev`
+- **Panya API** على Cloudflare Worker: `https://panya-api.panya-hostaka.workers.dev/panya/api`
+- **D1** لحفظ بيانات الصور والأوصاف.
+- **Telegram Bot** لتخزين ملفات الوسائط، بدون R2 وبدون بطاقة دفع.
+
+النسخة المحلية (Docker + جسر Express) باقية كخيار رجوع. الصفحات المحلية تستخدم الجسر المحلي، والصفحات العامة تستخدم Worker. كود الـ Worker في `deploy/panya/cloudflare-worker/`.
 
 ## التشغيل محلياً (Podman + ImgBed)
 

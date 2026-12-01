@@ -1,0 +1,17 @@
+name = "panya-api"
+main = "src/index.js"
+compatibility_date = "2026-11-30"
+workers_dev = true
+
+[[d1_databases]]
+binding = "PANYA_DB"
+database_name = "panya-imgbed"
+database_id = "87f6fbb8-f772-48a2-bcfc-eb448ff01f9d"
+
+[vars]
+IMGBED_BASE = "https://panya-imgbed.pages.dev"
+IMGBED_UPLOAD_CHANNEL = "telegram"
+PUBLIC_API_BASE = "https://panya-api.panya-hostaka.workers.dev/panya/api"
+MAX_UPLOAD_MB = "95"
+MAX_ITEMS = "500"
+ALLOWED_ORIGINS = "*"

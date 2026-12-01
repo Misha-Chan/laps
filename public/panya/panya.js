@@ -169,6 +169,17 @@ function t(key) {
   return table[key] ?? STRINGS.ar[key] ?? key;
 }
 
+const CLOUD_API_BASE = 'https://panya-api.panya-hostaka.workers.dev/panya/api';
+
+function isLocalHost() {
+  const host = window.location.hostname;
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+}
+
+function defaultApiBase() {
+  return isLocalHost() ? '/panya/api' : CLOUD_API_BASE;
+}
+
 function normalizeApiBase(raw) {
   let value = String(raw || '').trim();
   if (!value) return '/panya/api';
@@ -211,13 +222,18 @@ async function resolveApiBase() {
       if (Number(config.maxUploadMb) > 0) {
         state.config.maxUploadMb = Number(config.maxUploadMb);
       }
-      if (config.apiBase) return normalizeApiBase(config.apiBase);
+      // Local pages keep using the local bridge. Public pages use the
+      // Cloudflare Worker even if an older Vercel env still points at the
+      // legacy tunnel; ?api=... remains an explicit override.
+      if (isLocalHost() && config.apiBase) {
+        return normalizeApiBase(config.apiBase);
+      }
     }
   } catch {
     // Same-origin fallback is handled below.
   }
 
-  return '/panya/api';
+  return defaultApiBase();
 }
 
 function apiUrl(pathname) {
