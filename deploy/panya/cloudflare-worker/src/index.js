@@ -9,10 +9,23 @@ const MEDIA_TYPES = {
   'image/gif': { ext: 'gif', kind: 'image' },
   'image/webp': { ext: 'webp', kind: 'image' },
   'image/avif': { ext: 'avif', kind: 'image' },
+  'image/bmp': { ext: 'bmp', kind: 'image' },
+  'image/tiff': { ext: 'tiff', kind: 'image' },
+  'image/heic': { ext: 'heic', kind: 'image' },
+  'image/heif': { ext: 'heif', kind: 'image' },
+  'image/x-icon': { ext: 'ico', kind: 'image' },
+  'image/vnd.microsoft.icon': { ext: 'ico', kind: 'image' },
   'video/mp4': { ext: 'mp4', kind: 'video' },
   'video/webm': { ext: 'webm', kind: 'video' },
   'video/quicktime': { ext: 'mov', kind: 'video' },
   'video/ogg': { ext: 'ogv', kind: 'video' },
+  'video/x-matroska': { ext: 'mkv', kind: 'video' },
+  'video/x-msvideo': { ext: 'avi', kind: 'video' },
+  'video/3gpp': { ext: '3gp', kind: 'video' },
+  'video/3gpp2': { ext: '3g2', kind: 'video' },
+  'video/x-m4v': { ext: 'm4v', kind: 'video' },
+  'video/mpeg': { ext: 'mpeg', kind: 'video' },
+  'video/x-flv': { ext: 'flv', kind: 'video' },
 };
 
 const EXT_TYPES = {};
@@ -22,7 +35,7 @@ for (const [mime, info] of Object.entries(MEDIA_TYPES)) {
 EXT_TYPES.jpeg = EXT_TYPES.jpg;
 EXT_TYPES.m4v = EXT_TYPES.mp4;
 
-const EXT_ALIASES = { jpeg: 'jpg', m4v: 'mp4' };
+const EXT_ALIASES = { jpeg: 'jpg', m4v: 'mp4', tif: 'tiff', mpg: 'mpeg' };
 
 const buckets = new Map();
 
@@ -370,7 +383,10 @@ async function uploadItem(request, env) {
       kind: type.kind,
       size: file.size,
       uploadedAt,
-      mediaPath: `/media/${encodeURIComponent(remoteId)}/${encodeURIComponent(originalName)}`,
+      // Use the normalized remote name (with the correct extension) so the
+      // media route can always resolve the MIME type, even when the original
+      // browser filename had no extension or an unusual one.
+      mediaPath: `/media/${encodeURIComponent(remoteId)}/${encodeURIComponent(remoteName)}`,
     },
     warning,
   }, 201, env, request);
@@ -504,7 +520,11 @@ export default {
         if (request.method !== 'POST') {
           return errorJson('Method not allowed.', 405, 'METHOD_NOT_ALLOWED', env, request);
         }
-        if (hitLimit(`upload:${clientKey(request)}`, 20, 60 * 60 * 1000)) {
+        const uploadsPerHour = Math.max(
+          1,
+          Math.min(Number(env.UPLOAD_LIMIT_PER_HOUR) || 20, 1000)
+        );
+        if (hitLimit(`upload:${clientKey(request)}`, uploadsPerHour, 60 * 60 * 1000)) {
           return errorJson('طلبات كثيرة، حاول بعد قليل.', 429, 'RATE_LIMITED', env, request);
         }
         return await uploadItem(request, env);

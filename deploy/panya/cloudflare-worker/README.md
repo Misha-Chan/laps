@@ -14,6 +14,7 @@ Panya's public gallery API, running without a local PC.
 | `IMGBED_BASE` | var | `https://panya-imgbed.pages.dev` |
 | `IMGBED_UPLOAD_CHANNEL` | var | `telegram` |
 | `MAX_UPLOAD_MB` | var | `95` |
+| `UPLOAD_LIMIT_PER_HOUR` | var | `120` uploads per IP per hour (defaults to 20 if unset) |
 | `ALLOWED_ORIGINS` | var | `*` (or comma-separated origins) |
 | `IMGBED_AUTH_CODE` | secret (optional) | only if ImgBed user auth is enabled |
 

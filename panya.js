@@ -28,10 +28,23 @@ const MEDIA_TYPES = {
   'image/gif': { ext: 'gif', kind: 'image' },
   'image/webp': { ext: 'webp', kind: 'image' },
   'image/avif': { ext: 'avif', kind: 'image' },
+  'image/bmp': { ext: 'bmp', kind: 'image' },
+  'image/tiff': { ext: 'tiff', kind: 'image' },
+  'image/heic': { ext: 'heic', kind: 'image' },
+  'image/heif': { ext: 'heif', kind: 'image' },
+  'image/x-icon': { ext: 'ico', kind: 'image' },
+  'image/vnd.microsoft.icon': { ext: 'ico', kind: 'image' },
   'video/mp4': { ext: 'mp4', kind: 'video' },
   'video/webm': { ext: 'webm', kind: 'video' },
   'video/quicktime': { ext: 'mov', kind: 'video' },
   'video/ogg': { ext: 'ogv', kind: 'video' },
+  'video/x-matroska': { ext: 'mkv', kind: 'video' },
+  'video/x-msvideo': { ext: 'avi', kind: 'video' },
+  'video/3gpp': { ext: '3gp', kind: 'video' },
+  'video/3gpp2': { ext: '3g2', kind: 'video' },
+  'video/x-m4v': { ext: 'm4v', kind: 'video' },
+  'video/mpeg': { ext: 'mpeg', kind: 'video' },
+  'video/x-flv': { ext: 'flv', kind: 'video' },
 };
 
 const EXT_TYPES = {};
@@ -41,7 +54,7 @@ for (const [mime, info] of Object.entries(MEDIA_TYPES)) {
 EXT_TYPES.jpeg = EXT_TYPES.jpg;
 EXT_TYPES.m4v = EXT_TYPES.mp4;
 
-const EXT_ALIASES = { jpeg: 'jpg', m4v: 'mp4' };
+const EXT_ALIASES = { jpeg: 'jpg', m4v: 'mp4', tif: 'tiff', mpg: 'mpeg' };
 
 const asyncHandler = (fn) => (req, res, next) => {
   Promise.resolve(fn(req, res, next)).catch(next);
