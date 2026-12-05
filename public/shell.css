@@ -110,6 +110,15 @@ a {
   display: block;
 }
 
+/* New brand lockup: white artwork, inverted on light surfaces and left white on dark. */
+.brand img.brand-lockup-img {
+  width: auto;
+  height: 22px;
+  border-radius: 0;
+  filter: invert(1);
+}
+html[data-theme="dark"] .brand img.brand-lockup-img { filter: none; }
+
 .brand-name {
   font-size: 1.08rem;
   font-weight: 700;
