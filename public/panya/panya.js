@@ -10,8 +10,11 @@ const STRINGS = {
     trialBadge: 'تجربة',
     trialNote: 'Panya تجربة جديدة لتخزين الوسائط على ImgBed. قد يتوقف المعرض مؤقتًا إذا توقفت حاوية ImgBed أو انقطع الاتصال.',
     heroTitle: 'شارك لحظة، وشوفها أي أحد.',
-    heroText: 'Panya معرض صور وفيديو عام بدون تسجيل دخول. ارفع ملفك وسيظهر مباشرة للجميع.',
+    heroText: 'Panya تجربة لتخزين الوسائط على ImgBed. جسر الرفع يعمل في الخلفية، وعرض المعرض متوقف مؤقتًا لأسباب خصوصية.',
     noLogin: 'بدون تسجيل دخول',
+    experimentTitle: 'عرض الوسائط متوقف مؤقتًا',
+    experimentText: 'Panya تجربة لتخزين الوسائط على ImgBed. جسر الرفع لا يزال يعمل في الخلفية، بينما العرض العام متوقف لأسباب خصوصية.',
+    viewerPaused: 'مشاهد الوسائط متوقف مؤقتًا.',
     galleryTitle: 'أحدث المشاركات',
     loading: 'جارٍ التحميل…',
     emptyTitle: 'المعرض فاضي حالياً',
@@ -61,8 +64,11 @@ const STRINGS = {
     trialBadge: 'Trial',
     trialNote: 'Panya is a new experiment using ImgBed for media storage. The gallery may pause briefly if the ImgBed container stops or loses connection.',
     heroTitle: 'Share a moment. Let everyone see it.',
-    heroText: 'Panya is a public image and video gallery with no sign-in. Upload a file and it appears for everyone.',
+    heroText: 'Panya is an ImgBed storage experiment. The upload bridge keeps working in the background; gallery display is paused for privacy.',
     noLogin: 'No sign-in needed',
+    experimentTitle: 'Media display paused',
+    experimentText: 'Panya is an ImgBed storage experiment. The upload bridge keeps working in the background while public gallery display is paused for privacy.',
+    viewerPaused: 'Media viewer paused.',
     galleryTitle: 'Latest posts',
     loading: 'Loading…',
     emptyTitle: 'The gallery is empty',
@@ -382,90 +388,25 @@ function renderItems() {
   gallery.textContent = '';
   gallery.setAttribute('aria-busy', 'false');
   hideError();
-
-  if (!state.items.length) {
-    emptyState.hidden = false;
-    if (noResultsState) noResultsState.hidden = true;
-    countLabel.textContent = '';
-    return;
-  }
-
-  const items = visibleItems();
   emptyState.hidden = true;
-  if (noResultsState) noResultsState.hidden = items.length !== 0;
-  countLabel.textContent = t('count').replace('{n}', String(items.length));
+  if (noResultsState) noResultsState.hidden = true;
+  countLabel.textContent = '';
 
-  const fragment = document.createDocumentFragment();
-  items.forEach((item) => fragment.appendChild(createCard(item)));
-  gallery.appendChild(fragment);
+  // عرض الوسائط متوقف مؤقتًا لأسباب خصوصية — الصفحة تشرح التجربة فقط.
+  const notice = document.createElement('div');
+  notice.className = 'state experiment';
+  notice.innerHTML = `
+    <span class="state-icon" aria-hidden="true">ℹ</span>
+    <h3>${t('experimentTitle')}</h3>
+    <p>${t('experimentText')}</p>
+  `;
+  gallery.appendChild(notice);
 }
 
-function createCard(item) {
-  const card = document.createElement('article');
-  card.className = 'card';
-  card.tabIndex = 0;
-  card.setAttribute('aria-label', item.caption || item.name || t('open'));
-
-  const mediaWrap = document.createElement('div');
-  mediaWrap.className = 'card-media';
-
-  const source = apiUrl(item.mediaPath);
-
-  if (item.kind === 'video') {
-    const video = document.createElement('video');
-    video.src = source;
-    video.controls = true;
-    video.preload = 'metadata';
-    video.playsInline = true;
-    video.setAttribute('playsinline', '');
-    mediaWrap.appendChild(video);
-  } else {
-    const image = document.createElement('img');
-    image.src = source;
-    image.alt = item.caption || item.name || 'Panya media';
-    image.loading = 'lazy';
-    image.decoding = 'async';
-    mediaWrap.appendChild(image);
-  }
-
-  const badge = document.createElement('span');
-  badge.className = `badge ${item.kind === 'video' ? 'video' : 'image'}`;
-  badge.textContent = t(item.kind === 'video' ? 'video' : 'image');
-  mediaWrap.appendChild(badge);
-
-  const body = document.createElement('div');
-  body.className = 'card-body';
-
-  const caption = document.createElement('p');
-  caption.className = 'card-caption';
-  if (item.caption) {
-    caption.textContent = item.caption;
-  } else {
-    caption.textContent = t('noCaption');
-    caption.classList.add('muted');
-  }
-
-  const meta = document.createElement('p');
-  meta.className = 'card-meta';
-  meta.textContent = [formatSize(item.size), formatDate(item.uploadedAt)]
-    .filter(Boolean)
-    .join(' · ');
-
-  body.append(caption, meta);
-  card.append(mediaWrap, body);
-
-  card.addEventListener('click', (event) => {
-    if (event.target.closest('video, a, button')) return;
-    openViewer(item);
-  });
-
-  card.addEventListener('keydown', (event) => {
-    if (event.key !== 'Enter' && event.key !== ' ') return;
-    if (event.target.closest('video, a, button')) return;
-    event.preventDefault();
-    openViewer(item);
-  });
-
+function createCard() {
+  // لا تُعرض وسائط في المعرض الآن؛ الدالة محتفظة بها للتوافق فقط.
+  const card = document.createElement('div');
+  card.hidden = true;
   return card;
 }
 
@@ -496,34 +437,9 @@ async function loadItems({ silent = false } = {}) {
   }
 }
 
-function openViewer(item) {
-  if (viewer.open) viewer.close();
-  viewerStage.textContent = '';
-
-  const source = apiUrl(item.mediaPath);
-
-  if (item.kind === 'video') {
-    const video = document.createElement('video');
-    video.src = source;
-    video.controls = true;
-    video.autoplay = true;
-    video.playsInline = true;
-    video.setAttribute('playsinline', '');
-    viewerStage.appendChild(video);
-  } else {
-    const image = document.createElement('img');
-    image.src = source;
-    image.alt = item.caption || item.name || 'Panya media';
-    viewerStage.appendChild(image);
-  }
-
-  viewerCaption.textContent = item.caption || item.name || t('noCaption');
-  viewerMeta.textContent = [formatSize(item.size), formatDate(item.uploadedAt)]
-    .filter(Boolean)
-    .join(' · ');
-
-  viewer.showModal();
-  viewerClose.focus();
+function openViewer() {
+  // مشاهد الوسائط متوقف مؤقتًا — لا تُعرض أي ملفات من ImgBed في المعرض.
+  showToast(t('viewerPaused'));
 }
 
 function isAllowedFile(file) {
