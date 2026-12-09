@@ -82,6 +82,19 @@ migration.
 If a Turso token was ever pasted into a screenshot or chat, rotate it after
 the migration and delete the local env file.
 
+### 2026-12-10 migration result
+
+- Production platform DB: 14 chat images re-keyed — 5 in `messages.image`,
+  9 in `group_messages.image`; 0 shared with public content.
+- All 14 rows now store `/media/<token>/file.<ext>` URLs; old `/media/<id>/...`
+  URLs return `403 MEDIA_PRIVATE`, and the old D1 rows return `404`.
+- New token URLs return `200` with `Cache-Control: private, no-store`.
+- `group_messages.from_avatar`, avatars, posts, stories, apps, articles and
+  wiki covers were left untouched and still return `200`.
+- The example leaked id `1796571431149_panya-mxc08n48-48ea62903aa7.png` is the
+  cover of public wiki post `6`; it was intentionally left public. To kill that
+  exact URL, edit/re-key the wiki cover or remove the post separately.
+
 ## Client-side scope
 
 Chat uploads must send `scope=private`:

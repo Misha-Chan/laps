@@ -9,3 +9,4 @@ node_modules/
 .panya-media-secret
 .panya-admin-token
 .env.turso
+panya-migrate-backup-*.json
