@@ -55,7 +55,15 @@ node deploy/panya/migrate-private-media.js --apply
 # Safer alternative: tokenize + scope=private without re-keying (reversible,
 # but the raw ImgBed id remains valid if someone already knows it):
 node deploy/panya/migrate-private-media.js --apply --no-rekey
+
+# Re-key one specific leaked id (or full media URL) even if its message was
+# deleted. Do not use this if a live message still points at that id; the
+# message would 403 until it is rewritten.
+node deploy/panya/migrate-private-media.js --apply --ids=<real-id-or-url>
 ```
+
+The script falls back to `curl -4` automatically when Node's `fetch` cannot
+reach the Turso endpoint (a broken IPv6 route is common on Linux).
 
 The script scans `messages` + `group_messages` (override with
 `--tables=...`), skips ids that are also used by posts/stories/avatars, and

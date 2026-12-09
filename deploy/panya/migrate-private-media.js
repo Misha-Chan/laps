@@ -31,6 +31,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 const API = (process.env.PANYA_API || 'https://panya-api.panya-hostaka.workers.dev/panya/api')
   .replace(/\/+$/, '');
@@ -44,6 +45,18 @@ const CHAT_TABLES = (() => {
   const m = process.argv.find((a) => a.startsWith('--tables='));
   const list = m ? m.slice('--tables='.length).split(',') : ['messages', 'group_messages'];
   return new Set(list.map((s) => s.trim()).filter(Boolean));
+})();
+
+// Explicit ids (or full media URLs) to re-key even when no chat row references
+// them anymore. Useful for a specific leaked link whose message was deleted.
+const FORCED_IDS = (() => {
+  const m = process.argv.find((a) => a.startsWith('--ids='));
+  if (!m) return [];
+  return m.slice('--ids='.length).split(',').map((raw) => {
+    const value = raw.trim();
+    const match = value.match(/\/media\/([^/?#\s"'<>]+)\//);
+    return match ? match[1] : value;
+  }).filter(Boolean);
 })();
 
 function readAdminKey() {
@@ -108,19 +121,43 @@ function decodeResult(result) {
 }
 
 async function pipeline(requests) {
-  const res = await fetch(`${DB_URL}/v2/pipeline`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${DB_TOKEN}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ requests: [...requests, { type: 'close' }] }),
-  });
-  const text = await res.text();
-  if (!res.ok) throw new Error(`Turso HTTP ${res.status}: ${text.slice(0, 300)}`);
+  const body = JSON.stringify({ requests: [...requests, { type: 'close' }] });
+  let text;
+
+  try {
+    const res = await fetch(`${DB_URL}/v2/pipeline`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${DB_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body,
+    });
+    text = await res.text();
+    if (!res.ok) throw new Error(`Turso HTTP ${res.status}: ${text.slice(0, 300)}`);
+  } catch (error) {
+    // Some Linux setups have a broken IPv6 route to the Turso endpoint while
+    // curl happily falls back to IPv4. Retry through curl in that case.
+    if (/^Turso HTTP /.test(String(error.message))) throw error;
+    try {
+      text = execFileSync('curl', [
+        '-4', '-sS', '--max-time', '90', '-X', 'POST',
+        `${DB_URL}/v2/pipeline`,
+        '-H', `Authorization: Bearer ${DB_TOKEN}`,
+        '-H', 'Content-Type: application/json',
+        '--data-binary', '@-',
+      ], {
+        input: body,
+        maxBuffer: 64 * 1024 * 1024,
+      }).toString();
+    } catch (curlError) {
+      throw new Error(`تعذّر الاتصال بـ Turso: ${error.message} / ${curlError.message}`);
+    }
+  }
+
   let data;
   try { data = JSON.parse(text); } catch {
-    throw new Error(`Turso رد غير صالح: ${text.slice(0, 300)}`);
+    throw new Error(`Turso رد غير صالح: ${String(text).slice(0, 300)}`);
   }
   const out = [];
   for (const r of data.results || []) {
@@ -278,6 +315,18 @@ function clip(id) {
   eligible.sort();
   shared.sort();
 
+  // Re-key explicitly requested ids only when no public/other table uses them.
+  const forced = [];
+  for (const id of FORCED_IDS) {
+    if (eligible.includes(id) || shared.includes(id)) continue;
+    const owners = idTables.get(id) || new Set();
+    if ([...owners].some((t) => !CHAT_TABLES.has(t))) {
+      shared.push(id);
+      continue;
+    }
+    forced.push(id);
+  }
+
   const limitedRows = LIMIT ? chatRefs.slice(0, LIMIT) : chatRefs;
   const limitedIds = new Set();
   for (const r of limitedRows) for (const m of r.matches) limitedIds.add(m.id);
@@ -288,6 +337,7 @@ function clip(id) {
   console.log(`معرّفات فريدة في المحادثات: ${chatIds.size}`);
   console.log(`مؤهّلة (محادثات فقط): ${eligible.filter((id) => limitedIds.has(id)).length}`);
   console.log(`مشتركة مع منشورات/ملفات أخرى (تُترك كما هي): ${shared.length}`);
+  if (forced.length) console.log(`معرّفات محددة بالطلب: ${forced.length}`);
   if (eligible.length) {
     console.log('  أمثلة:', eligible.filter((id) => limitedIds.has(id)).slice(0, 8).map(clip).join(', '));
   }
@@ -312,7 +362,10 @@ function clip(id) {
 
   const idMap = new Map(); // oldId -> { newId, mediaPath }
   const failed = [];
-  const uniqueIds = eligible.filter((id) => limitedIds.has(id));
+  const uniqueIds = [...new Set([
+    ...eligible.filter((id) => limitedIds.has(id)),
+    ...forced,
+  ])];
 
   console.log('');
   console.log(`معالجة ${uniqueIds.length} معرّف…`);
