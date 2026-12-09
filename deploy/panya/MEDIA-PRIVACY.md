@@ -62,13 +62,25 @@ node deploy/panya/migrate-private-media.js --apply --no-rekey
 node deploy/panya/migrate-private-media.js --apply --ids=<real-id-or-url>
 ```
 
-The script falls back to `curl -4` automatically when Node's `fetch` cannot
-reach the Turso endpoint (a broken IPv6 route is common on Linux).
+The script uses `curl -4` for Turso by default because Node's `fetch` can hang
+on Linux hosts with a broken IPv6 route; it falls back to `fetch` only if
+`curl` is unavailable.
 
-The script scans `messages` + `group_messages` (override with
-`--tables=...`), skips ids that are also used by posts/stories/avatars, and
-writes `panya-migrate-backup-<ts>.json` (0600) with the old message rows and
-storage rows before changing anything.
+It scans a curated set of media columns (chat images plus posts, stories,
+avatars, pages, apps, articles, news and wiki pages), treats only
+`messages.image` and `group_messages.image` as private chat media, skips ids
+that are also used by public content, and writes
+`panya-migrate-backup-<ts>.json` (0600) with the old message rows and storage
+rows before changing anything. `group_messages.from_avatar` and other avatar
+columns are public and are never re-keyed as chat media.
+
+A media id that appears in `wiki_posts.image` is a public wiki cover, not chat
+media. `--ids` reports it as shared and skips it; invalidating that URL means
+editing the wiki post cover (or deleting the post), not running the chat
+migration.
+
+If a Turso token was ever pasted into a screenshot or chat, rotate it after
+the migration and delete the local env file.
 
 ## Client-side scope
 
