@@ -328,6 +328,11 @@ async function uploadItem(request, env) {
   }
 
   const caption = sanitizeCaption(form.get('caption'));
+  // public: posts, stories, avatars. private: chat / group messages.
+  // Clients choose the scope; the returned token enforces access either way.
+  const scope = String(form.get('scope') || '').trim().toLowerCase() === 'private'
+    ? 'private'
+    : 'public';
   const id = `${Date.now().toString(36)}-${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
   const remoteName = `panya-${id}.${type.ext}`;
 
@@ -365,37 +370,66 @@ async function uploadItem(request, env) {
 
   try {
     await env.PANYA_DB.prepare(
-      'INSERT INTO panya_items (id, original_name, caption, mime, kind, size, uploaded_at) ' +
-      'VALUES (?, ?, ?, ?, ?, ?, ?)'
-    ).bind(remoteId, originalName, caption, type.mime, type.kind, file.size, uploadedAt).run();
+      'INSERT INTO panya_items (id, original_name, caption, mime, kind, size, uploaded_at, scope) ' +
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    ).bind(remoteId, originalName, caption, type.mime, type.kind, file.size, uploadedAt, scope).run();
   } catch (error) {
     warning = 'تم رفع الملف، لكن تعذّر حفظ الوصف.';
     console.error('Panya D1 insert failed:', error.message);
   }
 
+  // The real ImgBed id never leaves the server: the path carries an encrypted
+  // token, so a client cannot derive the direct storage URL.
+  const token = await encodeMediaToken(env, { i: remoteId, s: scope, e: 0 });
+
   return json({
     service: 'Panya',
     item: {
-      id: remoteId,
+      id: token,
       name: originalName,
       caption,
       mime: type.mime,
       kind: type.kind,
       size: file.size,
       uploadedAt,
-      // Use the normalized remote name (with the correct extension) so the
-      // media route can always resolve the MIME type, even when the original
-      // browser filename had no extension or an unusual one.
-      mediaPath: `/media/${encodeURIComponent(remoteId)}/${encodeURIComponent(remoteName)}`,
+      scope,
+      // Use a neutral name: exposing the storage filename would leak the
+      // ImgBed id even though the path segment itself is encrypted.
+      mediaPath: mediaTokenPath(token, `file.${type.ext}`),
     },
     warning,
   }, 201, env, request);
 }
 
-async function mediaItem(request, env, id, name) {
+async function mediaItem(request, env, ref, name) {
   const base = normalizeBase(env.IMGBED_BASE);
   if (!base) {
     return errorJson('تخزين Panya غير مهيأ على Cloudflare.', 503, 'PANYA_NOT_CONFIGURED', env, request);
+  }
+
+  let id = String(ref || '');
+  let scope = 'public';
+  let expiresAt = 0;
+  let tokenValid = false;
+
+  const decoded = await decodeMediaToken(env, ref);
+  if (decoded) {
+    id = String(decoded.i || '');
+    scope = decoded.s === 'private' ? 'private' : 'public';
+    expiresAt = Number(decoded.e) || 0;
+    tokenValid = true;
+  } else {
+    // Legacy URL (/media/<real-id>/<name>) — check the stored scope.
+    scope = await getFileScope(env, id);
+  }
+
+  if (scope === 'private') {
+    if (!tokenValid) {
+      return errorJson('الملف خاص.', 403, 'MEDIA_PRIVATE', env, request);
+    }
+    if (expiresAt && expiresAt < Math.floor(Date.now() / 1000)) {
+      return errorJson('انتهت صلاحية الرابط.', 403, 'MEDIA_EXPIRED', env, request);
+    }
   }
 
   if (!id || id.length > 300 || id.includes('/') || id.includes('\\')) {
@@ -459,6 +493,15 @@ async function mediaItem(request, env, id, name) {
     out.set('Cache-Control', 'public, max-age=86400');
   }
 
+  // Private chat media must never be stored by shared/proxy caches: a leaked
+  // URL must stop working the moment it is revoked, not after a cache TTL.
+  if (scope === 'private') {
+    out.set('Cache-Control', 'private, no-store, max-age=0, must-revalidate');
+    out.set('Pragma', 'no-cache');
+    out.delete('etag');
+    out.delete('last-modified');
+  }
+
   if (!out.has('Content-Length') && env.PANYA_DB) {
     try {
       const row = await env.PANYA_DB.prepare(
@@ -495,6 +538,102 @@ function configFor(request, env) {
   };
 }
 
+// ============================================================
+// Media tokens — hide the real ImgBed id behind AES-256-GCM.
+// URL: /media/<token>/<name>. The client never sees the storage id,
+// so it cannot derive the direct ImgBed URL. Private tokens can
+// also carry an expiry (`e`, epoch seconds).
+// ============================================================
+function b64uEncode(bytes) {
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let s = '';
+  for (let i = 0; i < arr.length; i += 1) s += String.fromCharCode(arr[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function b64uDecode(text) {
+  const s = String(text || '').replace(/-/g, '+').replace(/_/g, '/');
+  const pad = s.length % 4 ? '='.repeat(4 - (s.length % 4)) : '';
+  const bin = atob(s + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+let mediaKeyCache = null;
+
+async function getMediaKey(env) {
+  if (mediaKeyCache) return mediaKeyCache;
+  const raw = b64uDecode(String(env.MEDIA_SECRET || ''));
+  if (raw.length !== 32) {
+    throw new Error('MEDIA_SECRET must be 32 raw bytes (base64url)');
+  }
+  mediaKeyCache = await crypto.subtle.importKey(
+    'raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']
+  );
+  return mediaKeyCache;
+}
+
+async function encodeMediaToken(env, payload) {
+  const key = await getMediaKey(env);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = new TextEncoder().encode(JSON.stringify(payload));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, data));
+  const merged = new Uint8Array(iv.length + ct.length);
+  merged.set(iv, 0);
+  merged.set(ct, iv.length);
+  return b64uEncode(merged);
+}
+
+async function decodeMediaToken(env, token) {
+  try {
+    const key = await getMediaKey(env);
+    const raw = b64uDecode(token);
+    if (raw.length <= 12) return null;
+    const iv = raw.slice(0, 12);
+    const ct = raw.slice(12);
+    const data = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+    const parsed = JSON.parse(new TextDecoder().decode(data));
+    return parsed && typeof parsed.i === 'string' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function mediaTokenPath(token, name) {
+  return `/media/${token}/${encodeURIComponent(name)}`;
+}
+
+// Scope lookup for legacy URLs (/media/<real-id>/<name>). Cached for 60s.
+const scopeCache = new Map();
+
+async function getFileScope(env, id) {
+  const hit = scopeCache.get(id);
+  if (hit && Date.now() - hit.at < 60000) return hit.scope;
+
+  let scope = 'public';
+  try {
+    const row = await env.PANYA_DB.prepare(
+      'SELECT scope FROM panya_items WHERE id = ?'
+    ).bind(id).first();
+    if (row && row.scope === 'private') scope = 'private';
+  } catch {
+    // If the column/table is unavailable, fall back to public.
+  }
+
+  if (scopeCache.size > 5000) scopeCache.clear();
+  scopeCache.set(id, { scope, at: Date.now() });
+  return scope;
+}
+
+function adminAuthorized(request, env, url) {
+  const expected = String(env.ITEMS_TOKEN || '').trim();
+  const provided = String(
+    request.headers.get('X-Panya-Key') || url.searchParams.get('key') || ''
+  ).trim();
+  return Boolean(expected && provided && provided === expected);
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -507,6 +646,196 @@ export default {
     try {
       if (path === '/panya/config' || path === '/panya/api/config') {
         return json(configFor(request, env), 200, env, request);
+      }
+
+      // Admin-only endpoints used by the one-time migration. Protected by the
+      // same ITEMS_TOKEN secret (X-Panya-Key header or ?key=).
+      if (path === '/panya/api/admin/link' || path === '/admin/link') {
+        if (!adminAuthorized(request, env, url)) {
+          return errorJson('غير مصرح.', 403, 'FORBIDDEN', env, request);
+        }
+        if (request.method !== 'POST') {
+          return errorJson('Method not allowed.', 405, 'METHOD_NOT_ALLOWED', env, request);
+        }
+        let body = {};
+        try { body = await request.json(); } catch { body = {}; }
+        const rawId = String(body.id || '').trim();
+        if (!rawId || rawId.length > 300 || rawId.includes('/') || rawId.includes('\\')) {
+          return errorJson('معرّف غير صالح.', 400, 'INVALID_ID', env, request);
+        }
+        const scope = String(body.scope || 'public').toLowerCase() === 'private'
+          ? 'private'
+          : 'public';
+        const exp = Math.max(0, Math.floor(Number(body.exp) || 0));
+        const name = String(body.name || rawId).replace(/[\/\\]/g, '_');
+        const token = await encodeMediaToken(env, { i: rawId, s: scope, e: exp });
+        return json({ mediaPath: mediaTokenPath(token, name), token }, 200, env, request);
+      }
+
+      if (path === '/panya/api/admin/scope' || path === '/admin/scope') {
+        if (!adminAuthorized(request, env, url)) {
+          return errorJson('غير مصرح.', 403, 'FORBIDDEN', env, request);
+        }
+        if (request.method !== 'POST') {
+          return errorJson('Method not allowed.', 405, 'METHOD_NOT_ALLOWED', env, request);
+        }
+        let body = {};
+        try { body = await request.json(); } catch { body = {}; }
+        const list = Array.isArray(body.items) ? body.items : [];
+        if (!list.length) {
+          return errorJson('قائمة فارغة.', 400, 'EMPTY', env, request);
+        }
+        let updated = 0;
+        const now = new Date().toISOString();
+        for (const entry of list.slice(0, 500)) {
+          const id = String((entry && entry.id) || '').trim();
+          if (!id || id.length > 300 || id.includes('/') || id.includes('\\')) continue;
+          const scope = String(entry.scope || 'public').toLowerCase() === 'private'
+            ? 'private'
+            : 'public';
+          try {
+            const res = await env.PANYA_DB.prepare(
+              'UPDATE panya_items SET scope = ? WHERE id = ?'
+            ).bind(scope, id).run();
+            let changes = Number(res && res.meta && res.meta.changes) || 0;
+            if (!changes) {
+              await env.PANYA_DB.prepare(
+                'INSERT INTO panya_items (id, original_name, caption, mime, kind, size, uploaded_at, scope) ' +
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+              ).bind(id, '', '', 'application/octet-stream', 'file', 0, now, scope).run();
+              changes = 1;
+            }
+            updated += changes;
+            scopeCache.delete(id);
+          } catch {
+            // Skip malformed entries; keep processing the batch.
+          }
+        }
+        return json({ updated }, 200, env, request);
+      }
+
+      // Inspect one storage record (used by the migration to verify an id and
+      // to back up the row before re-keying).
+      if (path === '/panya/api/admin/file' || path === '/admin/file') {
+        if (!adminAuthorized(request, env, url)) {
+          return errorJson('غير مصرح.', 403, 'FORBIDDEN', env, request);
+        }
+        const id = String(url.searchParams.get('id') || '').trim();
+        if (!id || id.length > 300 || id.includes('/') || id.includes('\\')) {
+          return errorJson('معرّف غير صالح.', 400, 'INVALID_ID', env, request);
+        }
+        const row = await env.PANYA_DB.prepare(
+          'SELECT * FROM files WHERE id = ?'
+        ).bind(id).first();
+        if (!row) {
+          return errorJson('الملف غير موجود.', 404, 'NOT_FOUND', env, request);
+        }
+        if (url.searchParams.get('full') === '1') {
+          return json({ row }, 200, env, request);
+        }
+        return json({
+          exists: true,
+          id: row.id,
+          mime: row.file_type,
+          size: row.file_size,
+          listType: row.list_type,
+        }, 200, env, request);
+      }
+
+      // Re-key an existing file: copy the ImgBed/D1 record under a fresh id,
+      // delete the old record, and return a brand-new opaque token. This is
+      // what actually invalidates leaked links: the old id stops resolving.
+      if (path === '/panya/api/admin/rekey' || path === '/admin/rekey') {
+        if (!adminAuthorized(request, env, url)) {
+          return errorJson('غير مصرح.', 403, 'FORBIDDEN', env, request);
+        }
+        if (request.method !== 'POST') {
+          return errorJson('Method not allowed.', 405, 'METHOD_NOT_ALLOWED', env, request);
+        }
+        let body = {};
+        try { body = await request.json(); } catch { body = {}; }
+        const oldId = String(body.id || '').trim();
+        if (!oldId || oldId.length > 300 || oldId.includes('/') || oldId.includes('\\')) {
+          return errorJson('معرّف غير صالح.', 400, 'INVALID_ID', env, request);
+        }
+        const scope = String(body.scope || 'private').toLowerCase() === 'public'
+          ? 'public'
+          : 'private';
+
+        const row = await env.PANYA_DB.prepare(
+          'SELECT * FROM files WHERE id = ?'
+        ).bind(oldId).first();
+        if (!row) {
+          return errorJson('الملف غير موجود.', 404, 'NOT_FOUND', env, request);
+        }
+
+        const extMatch = oldId.match(/\.([A-Za-z0-9]+)$/);
+        const ext = extMatch ? extMatch[1].toLowerCase() : 'bin';
+        const rand = crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+        const newName = `panya-${Date.now().toString(36)}-${rand}.${ext}`;
+        const newId = `${Date.now()}_${newName}`;
+
+        let metadata = {};
+        try { metadata = JSON.parse(row.metadata || '{}') || {}; } catch { metadata = {}; }
+        metadata.FileName = newName;
+        metadata.TimeStamp = Date.now();
+
+        const cols = [
+          'id', 'value', 'metadata', 'file_name', 'file_type', 'file_size',
+          'upload_ip', 'upload_address', 'list_type', 'timestamp', 'label',
+          'directory', 'channel', 'channel_name', 'tg_file_id', 'tg_chat_id',
+          'tg_bot_token', 'is_chunked', 'tags', 'created_at', 'updated_at',
+        ];
+        const placeholders = cols.map(() => '?').join(', ');
+        const insertFile = env.PANYA_DB.prepare(
+          `INSERT INTO files (${cols.join(', ')}) VALUES (${placeholders})`
+        ).bind(
+          newId, row.value, JSON.stringify(metadata), newName, row.file_type,
+          row.file_size, row.upload_ip, row.upload_address, row.list_type,
+          row.timestamp, row.label, row.directory, row.channel, row.channel_name,
+          row.tg_file_id, row.tg_chat_id, row.tg_bot_token, row.is_chunked,
+          row.tags, row.created_at, row.updated_at
+        );
+
+        const item = await env.PANYA_DB.prepare(
+          'SELECT original_name, caption, mime, kind, size, uploaded_at ' +
+          'FROM panya_items WHERE id = ?'
+        ).bind(oldId).first();
+        const uploadedAt = (item && item.uploaded_at) || new Date().toISOString();
+        const insertItem = env.PANYA_DB.prepare(
+          'INSERT INTO panya_items (id, original_name, caption, mime, kind, size, uploaded_at, scope) ' +
+          'VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+        ).bind(
+          newId,
+          (item && item.original_name) || '',
+          (item && item.caption) || '',
+          (item && item.mime) || row.file_type || 'application/octet-stream',
+          (item && item.kind) || 'file',
+          (item && item.size) || 0,
+          uploadedAt,
+          scope
+        );
+
+        // Keep the old metadata row private so the legacy worker URL reports
+        // 403 immediately, then delete the storage row so the direct ImgBed
+        // URL (/file/<old-id>) becomes a 404.
+        const lockOld = env.PANYA_DB.prepare(
+          'UPDATE panya_items SET scope = ? WHERE id = ?'
+        ).bind('private', oldId);
+        const deleteOld = env.PANYA_DB.prepare(
+          'DELETE FROM files WHERE id = ?'
+        ).bind(oldId);
+
+        await env.PANYA_DB.batch([insertFile, insertItem, lockOld, deleteOld]);
+        scopeCache.delete(oldId);
+        scopeCache.delete(newId);
+
+        const token = await encodeMediaToken(env, { i: newId, s: scope, e: 0 });
+        const name = `file.${ext}`;
+        return json(
+          { id: newId, mediaPath: mediaTokenPath(token, name), token },
+          200, env, request
+        );
       }
 
       if (path === '/panya/api/items' || path === '/items') {

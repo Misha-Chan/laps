@@ -6,3 +6,5 @@ node_modules/
 *.log
 
 .panya-data/
+.panya-media-secret
+.panya-admin-token
