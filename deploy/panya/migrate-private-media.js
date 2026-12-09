@@ -2,29 +2,24 @@
 /**
  * Panya → private chat media migration.
  *
- * Scans the platform Turso database for Panya media URLs stored in chat
- * tables (`messages`, `group_messages` by default), then:
- *   1. re-keys each chat-only file under a fresh ImgBed/D1 id,
- *   2. rewrites the stored URL to the encrypted worker path,
- *   3. blocks the old /media/<real-id> URL.
- *
- * The old id stops resolving at the storage layer, so a leaked link is dead
- * even if someone extracts the id from it.
+ * Re-keys Panya media used in chat messages, rewrites the stored URL to the
+ * encrypted worker path, and blocks the old /media/<real-id> URL.
  *
  * Safety:
  *   - dry-run by default (nothing is written),
- *   - files shared with posts/stories/avatars are skipped (not re-keyed),
- *   - a backup JSON (message rows + old storage rows) is written on --apply,
- *   - requires the worker admin key (ITEMS_TOKEN) and Turso credentials.
+ *   - only `messages.image` and `group_messages.image` are treated as private,
+ *   - ids that also appear in posts/stories/avatars/wiki pages are skipped,
+ *   - a backup JSON is written on --apply,
+ *   - requires TURSO_DATABASE_URL + TURSO_AUTH_TOKEN + the worker admin key.
  *
  * Usage:
  *   TURSO_DATABASE_URL=... TURSO_AUTH_TOKEN=... \
  *   PANYA_ADMIN_KEY=... node deploy/panya/migrate-private-media.js
  *
- *   ... --apply              # actually re-key + rewrite
- *   ... --no-rekey           # only tokenize + scope=private (reversible)
- *   ... --tables=messages,group_messages
- *   ... --limit=20           # inspect/process only the first 20 rows
+ *   ... --apply                 # re-key + rewrite
+ *   ... --no-rekey              # tokenize + scope=private only (reversible)
+ *   ... --ids=<id-or-url>       # also process a specific leaked id
+ *   ... --limit=1               # process only the first chat row (smoke test)
  */
 
 'use strict';
@@ -41,23 +36,58 @@ const LIMIT = (() => {
   const m = process.argv.find((a) => a.startsWith('--limit='));
   return m ? Math.max(1, Number(m.slice('--limit='.length)) || 0) : 0;
 })();
-const CHAT_TABLES = (() => {
-  const m = process.argv.find((a) => a.startsWith('--tables='));
-  const list = m ? m.slice('--tables='.length).split(',') : ['messages', 'group_messages'];
-  return new Set(list.map((s) => s.trim()).filter(Boolean));
+
+function idFromInput(input) {
+  let s = String(input || '').trim();
+  if (!s) return '';
+  const m = s.match(/\/media\/([^/?#\s"'<>]+)\//);
+  if (m) {
+    try { return decodeURIComponent(m[1]); } catch { return m[1]; }
+  }
+  s = s.split(/[?#]/)[0].replace(/^\/+|\/+$/g, '');
+  if (s.includes('/')) s = s.split('/').filter(Boolean).pop() || s;
+  try { return decodeURIComponent(s); } catch { return s; }
+}
+
+const FORCED_IDS = (() => {
+  const out = [];
+  for (const arg of process.argv) {
+    if (!arg.startsWith('--ids=')) continue;
+    for (const raw of arg.slice('--ids='.length).split(',')) {
+      const id = idFromInput(raw);
+      if (id) out.push(id);
+    }
+  }
+  return [...new Set(out)];
 })();
 
-// Explicit ids (or full media URLs) to re-key even when no chat row references
-// them anymore. Useful for a specific leaked link whose message was deleted.
-const FORCED_IDS = (() => {
-  const m = process.argv.find((a) => a.startsWith('--ids='));
-  if (!m) return [];
-  return m.slice('--ids='.length).split(',').map((raw) => {
-    const value = raw.trim();
-    const match = value.match(/\/media\/([^/?#\s"'<>]+)\//);
-    return match ? match[1] : value;
-  }).filter(Boolean);
-})();
+// Only these columns are private message media. from_avatar / avatars are
+// public profile data and must never be re-keyed as chat media.
+const CHAT_MEDIA_COLUMNS = [
+  ['messages', 'image'],
+  ['group_messages', 'image'],
+];
+
+// Every column that can hold a Panya media id. Used to detect ids that are
+// shared with public content (posts, stories, avatars, wiki pages, ...).
+const MEDIA_COLUMNS = [
+  ...CHAT_MEDIA_COLUMNS,
+  ['group_messages', 'from_avatar'],
+  ['records', 'image'], ['records', 'video'], ['records', 'user_avatar'], ['records', 'content'],
+  ['stories', 'media'],
+  ['users', 'avatar'], ['users', 'cover'],
+  ['groups', 'avatar'],
+  ['pages', 'avatar'], ['pages', 'cover'],
+  ['apps', 'icon'], ['apps', 'screenshots'],
+  ['articles', 'image'], ['articles', 'content'],
+  ['news_posts', 'image'], ['news_posts', 'body'],
+  ['wiki_posts', 'image'], ['wiki_posts', 'body'],
+  ['notifications', 'actor_avatar'],
+  ['record_comments', 'avatar'],
+  ['messages', 'content'], ['group_messages', 'content'], ['shizi_messages', 'content'],
+];
+
+const CHAT_COLUMN_SET = new Set(CHAT_MEDIA_COLUMNS.map(([t, c]) => `${t}.${c}`));
 
 function readAdminKey() {
   if (process.env.PANYA_ADMIN_KEY) return process.env.PANYA_ADMIN_KEY.trim();
@@ -80,8 +110,7 @@ const DB_URL = String(process.env.TURSO_DATABASE_URL || '')
 const DB_TOKEN = String(process.env.TURSO_AUTH_TOKEN || '').trim();
 
 if (!DB_URL || !DB_TOKEN) {
-  console.error('✖ يجب ضبط TURSO_DATABASE_URL و TURSO_AUTH_TOKEN (بيانات قاعدة منصة Hostaka/Orbithub).');
-  console.error('  مثال: TURSO_DATABASE_URL=libsql://... TURSO_AUTH_TOKEN=... node deploy/panya/migrate-private-media.js');
+  console.error('✖ يجب ضبط TURSO_DATABASE_URL و TURSO_AUTH_TOKEN (قاعدة منصة Hostaka/Orbithub).');
   process.exit(1);
 }
 if (!ADMIN_KEY) {
@@ -90,20 +119,6 @@ if (!ADMIN_KEY) {
 }
 
 // ---------------------------------------------------------------- Turso HTTP
-
-function arg(value) {
-  if (value === null || value === undefined) return { type: 'null' };
-  if (typeof value === 'number' && Number.isInteger(value)) {
-    return { type: 'integer', value: String(value) };
-  }
-  return { type: 'text', value: String(value) };
-}
-
-function stmt(sql, args) {
-  const s = { sql };
-  if (args && args.length) s.args = args.map(arg);
-  return { type: 'execute', stmt: s };
-}
 
 function cellValue(cell) {
   if (!cell || cell.type === 'null') return null;
@@ -120,38 +135,52 @@ function decodeResult(result) {
   });
 }
 
-async function pipeline(requests) {
-  const body = JSON.stringify({ requests: [...requests, { type: 'close' }] });
+function parseResults(data, labels) {
+  const results = data.results || [];
+  return labels.map((label, i) => {
+    const res = results[i];
+    const resp = (res && res.response) || {};
+    if (!res || res.type !== 'ok' || resp.type !== 'execute' || !resp.result) {
+      const message = (res && res.error && res.error.message)
+        || (resp.error && resp.error.message)
+        || 'query failed';
+      return { label, error: message, rows: [] };
+    }
+    return { label, error: '', rows: decodeResult(resp.result) };
+  });
+}
+
+async function runPipeline(sqls, labels) {
+  const body = JSON.stringify({
+    requests: [...sqls.map((sql) => ({ type: 'execute', stmt: { sql } })), { type: 'close' }],
+  });
   let text;
 
   try {
-    const res = await fetch(`${DB_URL}/v2/pipeline`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${DB_TOKEN}`,
-        'Content-Type': 'application/json',
-      },
-      body,
-    });
-    text = await res.text();
-    if (!res.ok) throw new Error(`Turso HTTP ${res.status}: ${text.slice(0, 300)}`);
-  } catch (error) {
-    // Some Linux setups have a broken IPv6 route to the Turso endpoint while
-    // curl happily falls back to IPv4. Retry through curl in that case.
-    if (/^Turso HTTP /.test(String(error.message))) throw error;
+    // curl -4 is deliberate: some Linux hosts have a broken IPv6 route to the
+    // Turso endpoint, while Node's fetch has no happy-eyeballs fallback.
+    text = execFileSync('curl', [
+      '-4', '-sS', '--max-time', '120', '-X', 'POST',
+      `${DB_URL}/v2/pipeline`,
+      '-H', `Authorization: Bearer ${DB_TOKEN}`,
+      '-H', 'Content-Type: application/json',
+      '--data-binary', '@-',
+    ], { input: body, maxBuffer: 128 * 1024 * 1024 }).toString();
+  } catch (curlError) {
     try {
-      text = execFileSync('curl', [
-        '-4', '-sS', '--max-time', '90', '-X', 'POST',
-        `${DB_URL}/v2/pipeline`,
-        '-H', `Authorization: Bearer ${DB_TOKEN}`,
-        '-H', 'Content-Type: application/json',
-        '--data-binary', '@-',
-      ], {
-        input: body,
-        maxBuffer: 64 * 1024 * 1024,
-      }).toString();
-    } catch (curlError) {
-      throw new Error(`تعذّر الاتصال بـ Turso: ${error.message} / ${curlError.message}`);
+      const res = await fetch(`${DB_URL}/v2/pipeline`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${DB_TOKEN}`,
+          'Content-Type': 'application/json',
+        },
+        body,
+        signal: AbortSignal.timeout(30000),
+      });
+      text = await res.text();
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${text.slice(0, 200)}`);
+    } catch (fetchError) {
+      throw new Error(`تعذّر الاتصال بـ Turso: ${curlError.message} / ${fetchError.message}`);
     }
   }
 
@@ -159,30 +188,7 @@ async function pipeline(requests) {
   try { data = JSON.parse(text); } catch {
     throw new Error(`Turso رد غير صالح: ${String(text).slice(0, 300)}`);
   }
-  const out = [];
-  for (const r of data.results || []) {
-    if (r.type === 'error') {
-      throw new Error(`Turso: ${(r.error && r.error.message) || 'unknown error'}`);
-    }
-    if (r.type === 'ok' && r.response && r.response.type === 'execute') {
-      out.push(decodeResult(r.response.result));
-    }
-  }
-  return out;
-}
-
-async function query(sql, args) {
-  const [rows] = await pipeline([stmt(sql, args)]);
-  return rows || [];
-}
-
-async function updateRows(updates) {
-  if (!updates.length) return;
-  const payload = updates.map((u) => stmt(
-    `UPDATE "${u.table}" SET "${u.column}" = ? WHERE rowid = ?`,
-    [u.value, u.rowid]
-  ));
-  await pipeline(payload);
+  return parseResults(data, labels);
 }
 
 // -------------------------------------------------------------- Worker admin
@@ -214,12 +220,7 @@ async function adminPost(name, body) {
 
 const MEDIA_RE = /\/media\/([^/?#\s"'<>]+)\/([^/?#\s"'<>]+)/g;
 
-function looksLikePanya(value) {
-  return /panya/i.test(value) || /^\s*\/media\//.test(value) || /["']\/media\//.test(value);
-}
-
 function looksLikeToken(seg) {
-  // AES-GCM tokens are long base64url strings and contain no dot.
   return seg.length >= 80 && !seg.includes('.');
 }
 
@@ -235,6 +236,10 @@ function clip(id) {
   return s.length > 44 ? `${s.slice(0, 18)}…${s.slice(-10)}` : s;
 }
 
+function isContentColumn(label) {
+  return /\.(content|body)$/.test(label);
+}
+
 // ---------------------------------------------------------------------- main
 
 (async () => {
@@ -242,86 +247,74 @@ function clip(id) {
   console.log(`API: ${API}`);
   console.log(`Turso: ${DB_URL.replace(/^https:\/\//, '')}`);
 
-  const tables = (await query(
-    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-  )).map((r) => r.name);
+  const labels = MEDIA_COLUMNS.map(([t, c]) => `${t}.${c}`);
+  const sqls = MEDIA_COLUMNS.map(([t, c]) =>
+    `SELECT rowid AS _rid, "${c}" AS _val FROM "${t}" WHERE "${c}" LIKE '%/media/%'`
+  );
 
-  const refs = [];          // one per (table,column,rowid) that has a media URL
-  const idTables = new Map(); // media id -> Set(table)
-  const scanned = [];
+  console.log('فحص أعمدة الوسائط…');
+  const results = await runPipeline(sqls, labels);
 
-  for (const table of tables) {
-    let columns = [];
-    try {
-      columns = await query(`PRAGMA table_info("${table}")`);
-    } catch (e) {
-      console.warn(`  ! تعذّر قراءة أعمدة ${table}: ${e.message}`);
+  const refs = [];
+  const idRefs = new Map(); // id -> Set("table.column")
+  const perColumn = new Map();
+
+  for (const result of results) {
+    if (result.error) {
+      console.warn(`  ! ${result.label}: ${result.error.slice(0, 100)}`);
       continue;
     }
-    const textCols = columns
-      .filter((c) => !/INT|REAL|FLOA|DOUB|BLOB|BOOL/i.test(String(c.type || '')))
-      .map((c) => c.name);
-    if (!textCols.length) continue;
-
+    const [table, column] = result.label.split('.');
+    const content = isContentColumn(result.label);
     let found = 0;
-    for (const column of textCols) {
-      let rows;
-      try {
-        rows = await query(
-          `SELECT rowid AS _rid, "${column}" AS _val FROM "${table}" WHERE "${column}" LIKE ?`,
-          ['%/media/%']
-        );
-      } catch (e) {
-        console.warn(`  ! ${table}.${column}: ${e.message}`);
-        continue;
-      }
-      for (const row of rows) {
-        const raw = String(row._val || '').replace(/\\\//g, '/');
-        if (!raw || !looksLikePanya(raw)) continue;
 
-        const matches = [];
-        for (const m of raw.matchAll(MEDIA_RE)) {
-          const id = m[1];
-          const name = m[2];
-          if (!id || looksLikeToken(id)) continue;
-          matches.push({ path: m[0], id, name });
-        }
-        if (!matches.length) continue;
+    for (const row of result.rows) {
+      const raw = String(row._val || '').replace(/\\\//g, '/');
+      if (!raw) continue;
+      if (content && !/panya/i.test(raw)) continue;
 
-        const record = { table, column, rowid: row._rid, value: raw, matches };
-        refs.push(record);
-        for (const match of matches) {
-          if (!idTables.has(match.id)) idTables.set(match.id, new Set());
-          idTables.get(match.id).add(table);
-        }
-        found += 1;
+      const matches = [];
+      for (const m of raw.matchAll(MEDIA_RE)) {
+        const id = m[1];
+        const name = m[2];
+        if (!id || looksLikeToken(id)) continue;
+        matches.push({ path: m[0], id, name });
       }
+      if (!matches.length) continue;
+
+      refs.push({ table, column, rowid: row._rid, value: raw, matches });
+      for (const match of matches) {
+        if (!idRefs.has(match.id)) idRefs.set(match.id, new Set());
+        idRefs.get(match.id).add(`${table}.${column}`);
+      }
+      found += 1;
     }
-    if (found) scanned.push(`${table}:${found}`);
+    if (found) perColumn.set(result.label, found);
   }
 
-  const chatRefs = refs.filter((r) => CHAT_TABLES.has(r.table));
+  const chatRefs = refs.filter((r) => CHAT_COLUMN_SET.has(`${r.table}.${r.column}`));
   const chatIds = new Set();
   for (const r of chatRefs) for (const m of r.matches) chatIds.add(m.id);
 
   const eligible = [];
   const shared = [];
   for (const id of chatIds) {
-    const owners = idTables.get(id) || new Set();
-    const outside = [...owners].some((t) => !CHAT_TABLES.has(t));
-    if (outside) shared.push(id);
+    const where = idRefs.get(id) || new Set();
+    const outside = [...where].filter((col) => !CHAT_COLUMN_SET.has(col));
+    if (outside.length) shared.push({ id, outside });
     else eligible.push(id);
   }
   eligible.sort();
-  shared.sort();
 
-  // Re-key explicitly requested ids only when no public/other table uses them.
   const forced = [];
   for (const id of FORCED_IDS) {
-    if (eligible.includes(id) || shared.includes(id)) continue;
-    const owners = idTables.get(id) || new Set();
-    if ([...owners].some((t) => !CHAT_TABLES.has(t))) {
-      shared.push(id);
+    if (eligible.includes(id)) continue;
+    if (shared.some((s) => s.id === id)) continue;
+    const where = idRefs.get(id);
+    if (!where) { forced.push(id); continue; }
+    const outside = [...where].filter((col) => !CHAT_COLUMN_SET.has(col));
+    if (outside.length) {
+      shared.push({ id, outside });
       continue;
     }
     forced.push(id);
@@ -332,23 +325,25 @@ function clip(id) {
   for (const r of limitedRows) for (const m of r.matches) limitedIds.add(m.id);
 
   console.log('');
-  console.log(`جداول فيها وسائط: ${scanned.join(', ') || '(لا شيء)'}`);
+  console.log(`أعمدة فيها وسائط: ${[...perColumn.entries()].map(([k, v]) => `${k}:${v}`).join(', ') || '(لا شيء)'}`);
   console.log(`صفوف محادثات فيها وسائط: ${chatRefs.length}${LIMIT ? ` (سيُعالج ${limitedRows.length})` : ''}`);
-  console.log(`معرّفات فريدة في المحادثات: ${chatIds.size}`);
+  console.log(`معرّفات المحادثات: ${chatIds.size}`);
   console.log(`مؤهّلة (محادثات فقط): ${eligible.filter((id) => limitedIds.has(id)).length}`);
-  console.log(`مشتركة مع منشورات/ملفات أخرى (تُترك كما هي): ${shared.length}`);
-  if (forced.length) console.log(`معرّفات محددة بالطلب: ${forced.length}`);
+  console.log(`مشتركة مع محتوى عام (تُترك): ${shared.length}`);
   if (eligible.length) {
-    console.log('  أمثلة:', eligible.filter((id) => limitedIds.has(id)).slice(0, 8).map(clip).join(', '));
+    console.log('  مؤهّلة:', eligible.filter((id) => limitedIds.has(id)).slice(0, 12).map(clip).join(', '));
   }
   if (shared.length) {
-    console.log('  مشتركة (أمثلة):', shared.slice(0, 8).map(clip).join(', '));
+    for (const s of shared.slice(0, 8)) {
+      console.log(`  مشترك ${clip(s.id)} عبر: ${s.outside.join(', ')}`);
+    }
   }
+  if (forced.length) console.log(`  معرّفات محددة بالطلب: ${forced.length}`);
 
   if (!APPLY) {
     console.log('');
     console.log('وضع المعاينة فقط. أعد التشغيل مع --apply للتنفيذ.');
-    console.log('  --no-rekey  لإبقاء المعرّف (تعطيل الرابط القديم فقط، دون حذف/إعادة تسمية).');
+    console.log('  --no-rekey  تعطيل الرابط القديم فقط دون إعادة ترميز.');
     return;
   }
 
@@ -360,7 +355,7 @@ function clip(id) {
     rows: [],
   };
 
-  const idMap = new Map(); // oldId -> { newId, mediaPath }
+  const idMap = new Map();
   const failed = [];
   const uniqueIds = [...new Set([
     ...eligible.filter((id) => limitedIds.has(id)),
@@ -416,7 +411,6 @@ function clip(id) {
       column: row.column,
       rowid: row.rowid,
       value: next,
-      oldValue: row.value,
     });
     backup.rows.push({
       table: row.table,
@@ -430,10 +424,13 @@ function clip(id) {
   console.log(`تحديث ${updates.length} صفًا في قاعدة المنصة…`);
   for (let i = 0; i < updates.length; i += 50) {
     const chunk = updates.slice(i, i + 50);
+    const sqls = chunk.map((u) => `UPDATE "${u.table}" SET "${u.column}" = '${String(u.value).replace(/'/g, "''")}' WHERE rowid = ${Number(u.rowid)}`);
     let attempt = 0;
     for (;;) {
       try {
-        await updateRows(chunk);
+        const res = await runPipeline(sqls, chunk.map((u) => `${u.table}.${u.column}`));
+        const errors = res.filter((r) => r.error);
+        if (errors.length) throw new Error(errors[0].error);
         break;
       } catch (e) {
         attempt += 1;
@@ -446,7 +443,6 @@ function clip(id) {
     }
   }
 
-  // Tokenize-only: lock the old ids after the URLs were rewritten.
   if (!REKEY) {
     const ids = uniqueIds.filter((id) => idMap.has(id));
     for (let i = 0; i < ids.length; i += 200) {
@@ -473,9 +469,6 @@ function clip(id) {
   if (failed.length) {
     console.log(`تعذّر ${failed.length} معرّفًا (بقي كما هو):`);
     for (const f of failed.slice(0, 12)) console.log(`  - ${clip(f.id)}: ${f.reason}`);
-  }
-  if (shared.length) {
-    console.log(`تُرك ${shared.length} معرّفًا مشتركًا مع منشورات/ملفات عامة دون تغيير.`);
   }
 })().catch((e) => {
   console.error('✖ فشل الترحيل:', e && e.message ? e.message : e);
