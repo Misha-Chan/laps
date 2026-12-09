@@ -36,6 +36,7 @@ const panya = createPanya({
   folderId: process.env.PANYA_TELEGRAM_FOLDER_ID,
   folderName: process.env.PANYA_TELEGRAM_FOLDER_NAME,
   publicApiBase: PANYA_CLOUD_API_BASE,
+  itemsToken: process.env.PANYA_ITEMS_TOKEN,
   dataDir: process.env.PANYA_DATA_DIR,
   maxUploadMb: process.env.PANYA_MAX_UPLOAD_MB,
   maxItems: process.env.PANYA_MAX_ITEMS,

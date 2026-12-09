@@ -205,6 +205,7 @@ function createPanya(options = {}) {
     Math.min(Number(options.maxUploadMb) || 95, 2000)
   );
   const maxUploadBytes = maxUploadMb * 1024 * 1024;
+  const itemsToken = String(options.itemsToken || '').trim();
   const maxItems = Math.max(1, Math.min(Number(options.maxItems) || 500, 5000));
   const uploadsPerHour = Math.max(
     1,
@@ -703,7 +704,19 @@ function createPanya(options = {}) {
   router.get(
     '/items',
     listLimiter,
-    asyncHandler(async (_req, res) => {
+    asyncHandler(async (req, res) => {
+      // لا تُعرض قائمة الملفات للعامة. الوصول الإداري فقط عبر
+      // X-Panya-Key أو ?key= المطابق لـ PANYA_ITEMS_TOKEN.
+      const provided = String(
+        req.headers['x-panya-key'] || req.query.key || ''
+      ).trim();
+      if (!itemsToken || !provided || provided !== itemsToken) {
+        return res.status(403).json({
+          error: 'قائمة الوسائط غير متاحة.',
+          code: 'ITEMS_DISABLED',
+        });
+      }
+
       const items = await getItems();
       res.setHeader('Cache-Control', 'no-store');
       res.json({

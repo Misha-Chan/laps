@@ -410,31 +410,10 @@ function createCard() {
   return card;
 }
 
-async function loadItems({ silent = false } = {}) {
-  if (!silent) showSkeleton();
-  hideError();
-
-  try {
-    const response = await fetch(apiUrl('/items'), { cache: 'no-store' });
-    const data = await response.json().catch(() => ({}));
-
-    if (!response.ok) {
-      const error = new Error(data.error || `HTTP ${response.status}`);
-      error.code = data.code;
-      throw error;
-    }
-
-    state.items = Array.isArray(data.items) ? data.items : [];
-    renderItems();
-  } catch (error) {
-    if (silent && state.items.length) return;
-
-    if (error.code === 'PANYA_NOT_CONFIGURED') {
-      showError(t('configuredHint'), false);
-    } else {
-      showError(error.message || t('storageError'), true);
-    }
-  }
+async function loadItems() {
+  // العرض متوقف لأسباب خصوصية — لا نجلب قائمة الملفات من الخادم إطلاقًا.
+  state.items = [];
+  renderItems();
 }
 
 function openViewer() {
@@ -720,10 +699,6 @@ viewer.addEventListener('close', () => {
   if (video) video.pause();
   viewerStage.textContent = '';
 });
-
-window.setInterval(() => {
-  if (!document.hidden && !state.uploading) loadItems({ silent: true });
-}, 60000);
 
 // ---- boot ---------------------------------------------------
 

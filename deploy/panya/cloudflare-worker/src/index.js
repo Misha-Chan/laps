@@ -139,7 +139,7 @@ function corsHeaders(env, request) {
   return {
     'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Range',
+    'Access-Control-Allow-Headers': 'Content-Type, Range, X-Panya-Key, Authorization',
     'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
@@ -510,6 +510,16 @@ export default {
       }
 
       if (path === '/panya/api/items' || path === '/items') {
+        // لا تُعرض قائمة الملفات للعامة إطلاقًا. كان هذا المسار يكشف كل
+        // وسائط المنصة (بما فيها المحادثات الخاصة). الوصول الإداري فقط
+        // عبر ترويسة X-Panya-Key أو ?key= المطابقة لـ ITEMS_TOKEN.
+        const expected = String(env.ITEMS_TOKEN || '').trim();
+        const provided = String(
+          request.headers.get('X-Panya-Key') || url.searchParams.get('key') || ''
+        ).trim();
+        if (!expected || !provided || provided !== expected) {
+          return errorJson('قائمة الوسائط غير متاحة.', 403, 'ITEMS_DISABLED', env, request);
+        }
         if (hitLimit(`list:${clientKey(request)}`, 120, 60 * 1000)) {
           return errorJson('طلبات كثيرة، حاول بعد قليل.', 429, 'RATE_LIMITED', env, request);
         }
