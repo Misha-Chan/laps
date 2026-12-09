@@ -8,3 +8,4 @@ node_modules/
 .panya-data/
 .panya-media-secret
 .panya-admin-token
+.env.turso
